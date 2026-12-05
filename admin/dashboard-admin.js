@@ -1568,6 +1568,57 @@ function abrirModalAdministrarTienda(
 
                 <div class="admin-detail-section">
 
+                    <h3>
+                        Zona de cobertura
+                    </h3>
+
+                    <p>
+                        Define el radio máximo de entrega de esta tienda,
+                        medido desde la ubicación del comercio hasta el destino del cliente.
+                    </p>
+
+                    <div class="field">
+                        <label for="radioCoberturaTiendaAdmin">
+                            Radio de cobertura
+                        </label>
+
+                        <div class="config-input-suffix">
+                            <input
+                                id="radioCoberturaTiendaAdmin"
+                                type="number"
+                                min="1"
+                                max="100"
+                                step="0.5"
+                                value="${Number.isFinite(Number(tienda.radioCoberturaKm)) && Number(tienda.radioCoberturaKm) > 0 ? Number(tienda.radioCoberturaKm) : ""}"
+                                placeholder="Ej. 5"
+                            >
+                            <span>km</span>
+                        </div>
+
+                        <small>
+                            Si no configuras un radio, la tienda no podrá recibir nuevos pedidos
+                            hasta que establezcas su cobertura.
+                        </small>
+                    </div>
+
+                    <div class="config-actions">
+                        <span class="save-status" id="estadoCoberturaTiendaAdmin">
+                            ${Number(tienda.radioCoberturaKm) > 0 ? `Cobertura actual: ${Number(tienda.radioCoberturaKm)} km.` : "Cobertura pendiente de configurar."}
+                        </span>
+
+                        <button
+                            type="button"
+                            id="btnGuardarCoberturaTiendaAdmin"
+                            class="btn-primary"
+                        >
+                            Guardar cobertura
+                        </button>
+                    </div>
+
+                </div>
+
+                <div class="admin-detail-section">
+
     <h3>
         Comisión MOTI
     </h3>
@@ -1806,7 +1857,61 @@ function abrirModalAdministrarTienda(
         }
     );
 
+    document
+        .getElementById("btnGuardarCoberturaTiendaAdmin")
+        ?.addEventListener("click", async () => {
+            await guardarCoberturaTiendaAdmin(tienda);
+        });
+
 }
+
+/* =========================================================
+   GUARDAR COBERTURA INDIVIDUAL DE TIENDA
+========================================================= */
+
+async function guardarCoberturaTiendaAdmin(tienda) {
+    const campo = document.getElementById("radioCoberturaTiendaAdmin");
+    const estado = document.getElementById("estadoCoberturaTiendaAdmin");
+    const boton = document.getElementById("btnGuardarCoberturaTiendaAdmin");
+
+    if (!campo) return;
+
+    const radio = Number(campo.value);
+
+    if (!Number.isFinite(radio) || radio < 1 || radio > 100) {
+        mostrarNotificacion("El radio debe estar entre 1 y 100 km.", "advertencia");
+        campo.focus();
+        return;
+    }
+
+    try {
+        if (boton) {
+            boton.disabled = true;
+            boton.textContent = "Guardando...";
+        }
+
+        await updateDoc(doc(db, "tiendas", tienda.id), {
+            radioCoberturaKm: Number(radio.toFixed(2)),
+            coberturaActualizadaPor: auth.currentUser?.uid || null,
+            coberturaActualizadaEn: serverTimestamp()
+        });
+
+        tienda.radioCoberturaKm = Number(radio.toFixed(2));
+
+        if (estado) estado.textContent = `Cobertura guardada: ${radio} km.`;
+
+        mostrarNotificacion(`Cobertura de ${tienda.nombre || "la tienda"} configurada en ${radio} km.`, "exito");
+    } catch (error) {
+        console.error("Error guardando cobertura de tienda:", error);
+        mostrarNotificacion("No se pudo guardar la cobertura. Verifica tus permisos de administrador.", "error");
+    } finally {
+        if (boton) {
+            boton.disabled = false;
+            boton.textContent = "Guardar cobertura";
+        }
+    }
+}
+
 
 /* =========================================================
    GUARDAR COMISIÓN INDIVIDUAL DE TIENDA
