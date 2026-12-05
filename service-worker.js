@@ -1,4 +1,4 @@
-const CACHE_NAME = "moti-go-v4";
+const CACHE_NAME = "moti-go-v5";
 
 const FILES_TO_CACHE = [
 
@@ -117,71 +117,96 @@ self.addEventListener(
     "fetch",
     (event) => {
 
-        // Las Cloud Functions son APIs dinámicas: nunca deben pasar por la
-        // caché offline ni recibir una respuesta sintética 503 del service worker.
-        // Si la API no responde, el navegador debe mostrar el error real de red.
+        const request = event.request;
+
+        // Solo interceptar GET. Las escrituras y APIs deben llegar a su destino.
+        if (request.method !== "GET") return;
+
         let requestUrl;
-        try { requestUrl = new URL(event.request.url); } catch { return; }
-        if (requestUrl.hostname.endsWith(".cloudfunctions.net")) {
+        try {
+            requestUrl = new URL(request.url);
+        } catch {
             return;
         }
 
-        /*
-         * Primero buscamos el recurso en caché.
-         * Si existe, lo devolvemos inmediatamente.
-         */
+        // No interceptar servicios externos ni APIs dinámicas de Firebase.
+        if (
+            requestUrl.origin !== self.location.origin ||
+            requestUrl.hostname.endsWith(".cloudfunctions.net") ||
+            requestUrl.pathname.includes("/__/") ||
+            requestUrl.pathname.includes("/identitytoolkit/") ||
+            requestUrl.pathname.includes("/firestore/")
+        ) {
+            return;
+        }
 
-        event.respondWith(
+        const esDocumento =
+            request.mode === "navigate" ||
+            request.destination === "document";
 
-            caches
-                .match(event.request)
-                .then((response) => {
+        const esCodigoAplicacion =
+            ["script", "style", "worker"].includes(request.destination) ||
+            /\\.(?:js|mjs|css)(?:$|\\?)/i.test(requestUrl.pathname);
 
-                    if (response) {
-
+        // HTML y código: red primero para no servir indefinidamente una versión
+        // antigua después de publicar cambios. Si no hay conexión, usar caché.
+        if (esDocumento || esCodigoAplicacion) {
+            event.respondWith(
+                fetch(request)
+                    .then((response) => {
+                        if (response && response.ok) {
+                            const copia = response.clone();
+                            caches.open(CACHE_NAME).then(cache => cache.put(request, copia));
+                        }
                         return response;
+                    })
+                    .catch(async () => {
+                        const cache = await caches.open(CACHE_NAME);
+                        const guardado = await cache.match(request);
+                        if (guardado) return guardado;
 
+                        if (esDocumento) {
+                            return (await cache.match("./index.html")) ||
+                                new Response("MOTI GO está sin conexión y esta página no está disponible.", {
+                                    status: 503,
+                                    statusText: "Offline",
+                                    headers: { "Content-Type": "text/plain; charset=utf-8" }
+                                });
+                        }
+
+                        return new Response("", {
+                            status: 503,
+                            statusText: "Offline"
+                        });
+                    })
+            );
+            return;
+        }
+
+        // Recursos estáticos: caché primero y actualización en segundo plano.
+        event.respondWith(
+            caches.match(request).then(async (guardado) => {
+                const solicitudRed = fetch(request).then(response => {
+                    if (response && response.ok) {
+                        caches.open(CACHE_NAME).then(cache => cache.put(request, response.clone()));
                     }
+                    return response;
+                });
 
+                if (guardado) {
+                    event.waitUntil(solicitudRed.catch(() => {}));
+                    return guardado;
+                }
 
-                    /*
-                     * Si no está en caché,
-                     * intentamos Internet.
-                     */
-
-                    return fetch(
-                        event.request
-                    )
-
-                    .catch(() => {
-
-                        /*
-                         * Si tampoco hay Internet,
-                         * devolvemos una respuesta válida
-                         * en lugar de dejar que el FetchEvent
-                         * falle.
-                         */
-
-                        console.warn(
-                            "📡 MOTI GO: recurso no disponible offline:",
-                            event.request.url
-                        );
-
-
-                        return new Response(
-                            "",
-                            {
-                                status: 503,
-                                statusText:
-                                    "Offline"
-                            }
-                        );
-
+                try {
+                    return await solicitudRed;
+                } catch {
+                    return new Response("", {
+                        status: 503,
+                        statusText: "Offline"
                     });
-
-                })
-
+                }
+            })
         );
-
     }
 );
