@@ -92,6 +92,42 @@ let pedidoTiendas =
 let pedidoCliente =
     null;
 
+// Resultado exacto mostrado en la revisión. Se reutiliza al confirmar
+// únicamente si destino, productos, tiendas y distancia siguen iguales.
+let tarifaRevisionMotiGoSnapshot = null;
+
+function crearFirmaCalculoTarifaMotiGo({
+    distanciaKm,
+    destino,
+    productos,
+    tiendas
+}) {
+    return JSON.stringify({
+        distanciaKm: Number(Number(distanciaKm).toFixed(4)),
+        destino: {
+            latitud: Number(destino?.latitud),
+            longitud: Number(destino?.longitud),
+            direccionId: destino?.direccionId || null
+        },
+        productos: (productos || []).map(item => ({
+            productoId: item.productoId,
+            tiendaId: item.tiendaId,
+            cantidad: Number(item.cantidad),
+            precio: Number(item.precio)
+        })).sort((a, b) =>
+            String(a.productoId).localeCompare(String(b.productoId))
+        ),
+        tiendas: (tiendas || []).map(item => ({
+            id: item.id || item.tiendaId,
+            subtotal: Number(item.subtotal),
+            comisionTiendaPorcentaje:
+                Number(item.comisionTiendaPorcentaje ?? 0)
+        })).sort((a, b) =>
+            String(a.id).localeCompare(String(b.id))
+        )
+    });
+}
+
 // =====================================================
 // PROTECCIÓN CONTRA PEDIDOS DUPLICADOS
 // =====================================================
@@ -816,23 +852,28 @@ async function calcularTarifaPreviewMotiGo(
         });
 
 
+    const firmaCalculo = crearFirmaCalculoTarifaMotiGo({
+        distanciaKm,
+        destino,
+        productos: productosPedido,
+        tiendas: tiendasParaComisiones
+    });
+
+    tarifaRevisionMotiGoSnapshot = {
+        firma: firmaCalculo,
+        resultado
+    };
+
     console.log(
         "🧮 MOTI GO - TARIFA PREVIA PARA REVISIÓN:",
         {
             distanciaKm,
-            numeroTiendas:
-                grupos.length,
-            tarifa:
-                resultado?.tarifaEntrega?.monto
+            numeroTiendas: grupos.length,
+            tarifa: resultado?.tarifaEntrega?.monto
         }
     );
 
-
-    return Number(
-        resultado
-            ?.tarifaEntrega
-            ?.monto
-    ) || 0;
+    return Number(resultado?.tarifaEntrega?.monto) || 0;
 
 }
 window.calcularTarifaPreviewMotiGo =
@@ -2939,6 +2980,83 @@ console.log(
     tiendasPedido
 );
 
+// =====================================================
+// VALIDAR COBERTURA DE CADA TIENDA
+// =====================================================
+// La cobertura se mide desde la tienda hasta el destino de
+// entrega seleccionado. No se usa el GPS actual del cliente
+// para esta validación.
+// =====================================================
+
+const tiendasFueraDeCobertura = [];
+
+for (const tiendaPedido of tiendasPedido) {
+    const tiendaCompleta = pedidoTiendas.find(
+        item => item.id === tiendaPedido.tiendaId
+    );
+
+    const radioCoberturaKm = Number(tiendaCompleta?.radioCoberturaKm);
+    const latTienda = Number(tiendaPedido.latitud);
+    const lngTienda = Number(tiendaPedido.longitud);
+    const latDestino = Number(destino.latitud);
+    const lngDestino = Number(destino.longitud);
+
+    const coordenadasValidas =
+        Number.isFinite(latTienda) &&
+        Number.isFinite(lngTienda) &&
+        Number.isFinite(latDestino) &&
+        Number.isFinite(lngDestino) &&
+        latTienda >= -90 && latTienda <= 90 &&
+        lngTienda >= -180 && lngTienda <= 180 &&
+        latDestino >= -90 && latDestino <= 90 &&
+        lngDestino >= -180 && lngDestino <= 180;
+
+    if (!Number.isFinite(radioCoberturaKm) || radioCoberturaKm <= 0 || !coordenadasValidas) {
+        tiendasFueraDeCobertura.push({
+            nombre: tiendaPedido.nombre,
+            motivo: !Number.isFinite(radioCoberturaKm) || radioCoberturaKm <= 0
+                ? "cobertura_sin_configurar"
+                : "coordenadas_no_validas"
+        });
+        continue;
+    }
+
+    const distanciaTiendaDestinoKm = calcularDistanciaEntrePuntosMotiGo(
+        latTienda,
+        lngTienda,
+        latDestino,
+        lngDestino
+    );
+
+    if (distanciaTiendaDestinoKm > radioCoberturaKm) {
+        tiendasFueraDeCobertura.push({
+            nombre: tiendaPedido.nombre,
+            motivo: "fuera_de_cobertura",
+            distanciaKm: Number(distanciaTiendaDestinoKm.toFixed(2)),
+            radioKm: radioCoberturaKm
+        });
+    }
+}
+
+if (tiendasFueraDeCobertura.length > 0) {
+    console.warn("🚫 MOTI GO: tiendas fuera de cobertura:", tiendasFueraDeCobertura);
+
+    const detalle = tiendasFueraDeCobertura.map(item => {
+        if (item.motivo === "cobertura_sin_configurar") {
+            return `${item.nombre}: el administrador todavía no configuró su cobertura`;
+        }
+        if (item.motivo === "coordenadas_no_validas") {
+            return `${item.nombre}: faltan coordenadas válidas`;
+        }
+        return `${item.nombre}: destino a ${item.distanciaKm} km; cobertura máxima ${item.radioKm} km`;
+    }).join("\n");
+
+    window.motiGoNotificar(
+        `No podemos aceptar este pedido porque una o más tiendas no cubren la dirección de entrega.\n${detalle}`
+    );
+    return;
+}
+
     // =====================================================
 // MOTOR DE COMISIONES MOTI GO
 // =====================================================
@@ -3321,22 +3439,24 @@ const esFundador =
 // EJECUTAR MOTOR DE COMISIONES
 // =====================================================
 
+const firmaCalculoFinal = crearFirmaCalculoTarifaMotiGo({
+    distanciaKm,
+    destino,
+    productos: productosPedido,
+    tiendas: tiendasParaComisiones
+});
+
 const resultadoComisiones =
-    await calcularComisionesPedido({
-
-        distanciaKm:
-
+    tarifaRevisionMotiGoSnapshot?.firma === firmaCalculoFinal
+        ? tarifaRevisionMotiGoSnapshot.resultado
+        : await calcularComisionesPedido({
             distanciaKm,
-
-        tiendas:
-
-            tiendasParaComisiones,
-
-        esFundador:
-
+            tiendas: tiendasParaComisiones,
             esFundador
+        });
 
-    });
+// Consumir el snapshot para que nunca se reutilice en otra revisión.
+tarifaRevisionMotiGoSnapshot = null;
 
 
 console.log(
@@ -4859,9 +4979,8 @@ function obtenerDestinoClienteMotiGo() {
     try {
 
         const guardado =
-            sessionStorage.getItem(
-                "motiGoDestinoSeleccionado"
-            );
+            sessionStorage.getItem("motiGoDestinoSeleccionado") ||
+            localStorage.getItem("motiGoDestinoSeleccionado");
 
         if (guardado) {
 

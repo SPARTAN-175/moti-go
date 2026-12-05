@@ -591,9 +591,90 @@ async function cargarTiendasDeLaZona(
             );
 
 
-        // =================================================
-        // ORDENAR POR DISTANCIA
-        // =================================================
+console.log(
+    "🏪 MOTI GO - TIENDAS DEL PEDIDO:",
+    tiendasPedido
+);
+
+// =====================================================
+// VALIDAR COBERTURA DE CADA TIENDA
+// =====================================================
+// La cobertura se mide desde la tienda hasta el destino de
+// entrega seleccionado. No se usa el GPS actual del cliente
+// para esta validación.
+// =====================================================
+
+const tiendasFueraDeCobertura = [];
+
+for (const tiendaPedido of tiendasPedido) {
+    const tiendaCompleta = pedidoTiendas.find(
+        item => item.id === tiendaPedido.tiendaId
+    );
+
+    const radioCoberturaKm = Number(tiendaCompleta?.radioCoberturaKm);
+    const latTienda = Number(tiendaPedido.latitud);
+    const lngTienda = Number(tiendaPedido.longitud);
+    const latDestino = Number(destino.latitud);
+    const lngDestino = Number(destino.longitud);
+
+    const coordenadasValidas =
+        Number.isFinite(latTienda) &&
+        Number.isFinite(lngTienda) &&
+        Number.isFinite(latDestino) &&
+        Number.isFinite(lngDestino) &&
+        latTienda >= -90 && latTienda <= 90 &&
+        lngTienda >= -180 && lngTienda <= 180 &&
+        latDestino >= -90 && latDestino <= 90 &&
+        lngDestino >= -180 && lngDestino <= 180;
+
+    if (!Number.isFinite(radioCoberturaKm) || radioCoberturaKm <= 0 || !coordenadasValidas) {
+        tiendasFueraDeCobertura.push({
+            nombre: tiendaPedido.nombre,
+            motivo: !Number.isFinite(radioCoberturaKm) || radioCoberturaKm <= 0
+                ? "cobertura_sin_configurar"
+                : "coordenadas_no_validas"
+        });
+        continue;
+    }
+
+    const distanciaTiendaDestinoKm = calcularDistanciaEntrePuntosMotiGo(
+        latTienda,
+        lngTienda,
+        latDestino,
+        lngDestino
+    );
+
+    if (distanciaTiendaDestinoKm > radioCoberturaKm) {
+        tiendasFueraDeCobertura.push({
+            nombre: tiendaPedido.nombre,
+            motivo: "fuera_de_cobertura",
+            distanciaKm: Number(distanciaTiendaDestinoKm.toFixed(2)),
+            radioKm: radioCoberturaKm
+        });
+    }
+}
+
+if (tiendasFueraDeCobertura.length > 0) {
+    console.warn("🚫 MOTI GO: tiendas fuera de cobertura:", tiendasFueraDeCobertura);
+
+    const detalle = tiendasFueraDeCobertura.map(item => {
+        if (item.motivo === "cobertura_sin_configurar") {
+            return `${item.nombre}: el administrador todavía no configuró su cobertura`;
+        }
+        if (item.motivo === "coordenadas_no_validas") {
+            return `${item.nombre}: faltan coordenadas válidas`;
+        }
+        return `${item.nombre}: destino a ${item.distanciaKm} km; cobertura máxima ${item.radioKm} km`;
+    }).join("\n");
+
+    window.motiGoNotificar(
+        `No podemos aceptar este pedido porque una o más tiendas no cubren la dirección de entrega.\n${detalle}`
+    );
+    return;
+}
+
+    // =====================================================
+// MOTOR DE COMISIONES MOTI GO
         //
         // Las tiendas con coordenadas válidas
         // aparecen primero.
@@ -4636,9 +4717,8 @@ function cargarDestinoSeleccionadoMotiGo() {
     try {
 
         const guardado =
-            sessionStorage.getItem(
-                "motiGoDestinoSeleccionado"
-            );
+            sessionStorage.getItem("motiGoDestinoSeleccionado") ||
+            localStorage.getItem("motiGoDestinoSeleccionado");
 
         if (!guardado) {
 
@@ -4811,12 +4891,25 @@ function guardarDestinoEnSesionMotiGo(destino) {
 
     };
 
+    const destinoSerializado = JSON.stringify(
+        destinoSeleccionadoMotiGo
+    );
+
+    // sessionStorage mantiene compatibilidad con el flujo actual;
+    // localStorage conserva la selección al volver a abrir la PWA.
     sessionStorage.setItem(
         "motiGoDestinoSeleccionado",
-        JSON.stringify(
-            destinoSeleccionadoMotiGo
-        )
+        destinoSerializado
     );
+    localStorage.setItem(
+        "motiGoDestinoSeleccionado",
+        destinoSerializado
+    );
+
+    window.dispatchEvent(new CustomEvent(
+        "motigo:destino-seleccionado",
+        { detail: { ...destinoSeleccionadoMotiGo } }
+    ));
 
     if (perfilCliente) {
 
@@ -4851,14 +4944,31 @@ function guardarDestinoEnSesionMotiGo(destino) {
 }
 
 
+window.addEventListener("motigo:destino-seleccionado", event => {
+    const destino = event.detail;
+    if (!destino || !coordenadasValidasDestinoMotiGo(destino.latitud, destino.longitud)) return;
+
+    destinoSeleccionadoMotiGo = {
+        ...destino,
+        latitud: Number(destino.latitud),
+        longitud: Number(destino.longitud)
+    };
+    renderizarDestinoEntregaMotiGo();
+});
+
+window.addEventListener("storage", event => {
+    if (event.key !== "motiGoDestinoSeleccionado") return;
+    cargarDestinoSeleccionadoMotiGo();
+    renderizarDestinoEntregaMotiGo();
+});
+
 function limpiarDestinoGuardadoMotiGo() {
 
     destinoSeleccionadoMotiGo =
         null;
 
-    sessionStorage.removeItem(
-        "motiGoDestinoSeleccionado"
-    );
+    sessionStorage.removeItem("motiGoDestinoSeleccionado");
+    localStorage.removeItem("motiGoDestinoSeleccionado");
 
     renderizarDestinoEntregaMotiGo();
 

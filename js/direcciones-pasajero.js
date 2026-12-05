@@ -127,10 +127,9 @@ function guardarDestinoSeleccionado(direccion) {
         longitud: Number(direccion.longitud)
     };
 
-    sessionStorage.setItem(
-        "motiGoDestinoSeleccionado",
-        JSON.stringify(destino)
-    );
+    const destinoSerializado = JSON.stringify(destino);
+    sessionStorage.setItem("motiGoDestinoSeleccionado", destinoSerializado);
+    localStorage.setItem("motiGoDestinoSeleccionado", destinoSerializado);
 
     window.location.href =
         "dashboard-cliente.html";
@@ -195,10 +194,9 @@ function usarUbicacionActual() {
 
             };
 
-            sessionStorage.setItem(
-                "motiGoDestinoSeleccionado",
-                JSON.stringify(destino)
-            );
+            const destinoSerializado = JSON.stringify(destino);
+            sessionStorage.setItem("motiGoDestinoSeleccionado", destinoSerializado);
+            localStorage.setItem("motiGoDestinoSeleccionado", destinoSerializado);
 
             window.location.href =
                 "dashboard-cliente.html";
