@@ -3,7 +3,7 @@ import { auth, db, rtdb } from "./firebase-config.js";
 import { onAuthStateChanged }
 from "https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js";
 
-import { doc, getDoc, onSnapshot }
+import { doc, getDoc, onSnapshot, updateDoc }
 from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 import {
@@ -75,7 +75,82 @@ function detenerGPS() {
     console.log("📍 GPS RTDB MOTI GO: detenido.");
 }
 
-window.motiGoGPS = { detener: detenerGPS };
+async function actualizarUbicacionAhora() {
+    const user = auth.currentUser;
+    const uid = user?.uid;
+
+    if (!uid || uid !== uidActivo || !referenciaUbicacion) {
+        throw new Error("El GPS del repartidor todavía no está inicializado.");
+    }
+
+    if (!navigator.geolocation) {
+        throw new Error("Este dispositivo no permite obtener ubicación GPS.");
+    }
+
+    const position = await new Promise((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+            resolve,
+            reject,
+            {
+                enableHighAccuracy: true,
+                maximumAge: 0,
+                timeout: 20000
+            }
+        );
+    });
+
+    if (!auth.currentUser || auth.currentUser.uid !== uid) {
+        throw new Error("La sesión cambió; vuelve a intentarlo.");
+    }
+
+    const lat = Number(position.coords.latitude);
+    const lng = Number(position.coords.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        throw new Error("El GPS devolvió coordenadas no válidas.");
+    }
+
+    const precision = Number.isFinite(position.coords.accuracy)
+        ? position.coords.accuracy : null;
+    const rumbo = Number.isFinite(position.coords.heading)
+        ? position.coords.heading : null;
+    const velocidad = Number.isFinite(position.coords.speed)
+        ? position.coords.speed : null;
+
+    // Sincroniza RTDB (telemetría) y Firestore (fuente que hoy consulta el mapa).
+    await update(referenciaUbicacion, {
+        uid,
+        latitud: lat,
+        longitud: lng,
+        precision,
+        rumbo,
+        velocidad,
+        activo: true,
+        actualizadoEn: serverTimestamp()
+    });
+
+    await updateDoc(doc(db, "usuarios", uid), {
+        latitud: lat,
+        longitud: lng,
+        precision,
+        rumbo,
+        velocidad,
+        ubicacionActualizadaEn: new Date()
+    });
+
+    ultimaActualizacion = Date.now();
+    console.log("📍 GPS MOTI GO: ubicación actualizada manualmente", {
+        latitud: lat,
+        longitud: lng,
+        precision
+    });
+
+    return { latitud: lat, longitud: lng, precision };
+}
+
+window.motiGoGPS = {
+    detener: detenerGPS,
+    actualizarAhora: actualizarUbicacionAhora
+};
 window.addEventListener("moti-go:logout", detenerGPS);
 
 onAuthStateChanged(auth, async (user) => {
@@ -236,4 +311,31 @@ function iniciarGPS(uid) {
     );
 
     console.log("📍 GPS RTDB: iniciado para", uid);
+}
+
+
+// Botón exclusivo para solicitar una lectura GPS nueva y sincronizarla.
+const botonActualizarUbicacion = document.getElementById("btnActualizarUbicacion");
+if (botonActualizarUbicacion) {
+    botonActualizarUbicacion.addEventListener("click", async () => {
+        const textoOriginal = botonActualizarUbicacion.textContent;
+        botonActualizarUbicacion.disabled = true;
+        botonActualizarUbicacion.textContent = "Obteniendo ubicación…";
+        try {
+            const ubicacion = await actualizarUbicacionAhora();
+            botonActualizarUbicacion.textContent = "Ubicación actualizada";
+            botonActualizarUbicacion.title = `Precisión GPS aproximada: ${Math.round(ubicacion.precision ?? 0)} m`;
+        } catch (error) {
+            console.error("📍 MOTI GO: no se pudo actualizar la ubicación manualmente:", error);
+            botonActualizarUbicacion.textContent = error?.code === 1
+                ? "Permite el acceso al GPS"
+                : "No se pudo actualizar";
+            botonActualizarUbicacion.title = error?.message || "Comprueba el GPS y los permisos del dispositivo.";
+        } finally {
+            setTimeout(() => {
+                botonActualizarUbicacion.disabled = false;
+                botonActualizarUbicacion.textContent = textoOriginal;
+            }, 2500);
+        }
+    });
 }
