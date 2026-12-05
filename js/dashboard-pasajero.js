@@ -1,7 +1,8 @@
 import { auth, db } from "./firebase-config.js"; 
 
 import {
-    calcularTarifaEntrega
+    calcularTarifaEntrega,
+    calcularComisionesPedido
 } from "./motigo-comisiones.js";
 
 import {
@@ -6003,367 +6004,121 @@ async function calcularTarifaEstimadaCarrito() {
 
     const itemsCarrito =
         Object.values(carrito)
-            .filter(
-                item =>
-                    item &&
-                    item.productoId &&
-                    item.tiendaId &&
-                    Number(item.cantidad || 0) > 0
+            .filter(item =>
+                item &&
+                item.productoId &&
+                item.tiendaId &&
+                Number(item.cantidad || 0) > 0
             );
 
+    if (!itemsCarrito.length) return 0;
 
-    if (!itemsCarrito.length) {
+    // La cotización usa el MISMO destino que la revisión del pedido.
+    // No usar userLat/userLng: esas coordenadas representan dónde está
+    // físicamente el cliente y no necesariamente dónde recibirá el pedido.
+    const destino = obtenerDestinoBaseMotiGo();
 
+    if (!destino || !coordenadasValidasDestinoMotiGo(
+        destino.latitud,
+        destino.longitud
+    )) {
+        console.warn(
+            "⚠️ MOTI GO: selecciona un destino válido para cotizar la entrega."
+        );
         return 0;
-
     }
 
+    const gruposPorTienda = new Map();
 
-    // =================================================
-    // OBTENER TIENDAS DEL CARRITO
-    // =================================================
-
-    const tiendasPedido =
-        [];
-
-
-    const tiendasIds =
-        [
-            ...new Set(
-                itemsCarrito.map(
-                    item =>
-                        item.tiendaId
-                )
-            )
-        ];
-
-
-    tiendasIds.forEach(
-        tiendaId => {
-
-            const tienda =
-                tiendasDisponibles.find(
-                    item =>
-                        item.id ===
-                        tiendaId
-                );
-
-
-            if (!tienda) {
-
-                return;
-
-            }
-
-
-            tiendasPedido.push({
-
-                id:
-                    tienda.id,
-
-                nombre:
-                    tienda.nombre ||
-                    "Tienda",
-
-                latitud:
-                    Number(
-                        tienda.latitud
-                    ),
-
-                longitud:
-                    Number(
-                        tienda.longitud
-                    )
-
-            });
-
+    itemsCarrito.forEach(item => {
+        if (!gruposPorTienda.has(item.tiendaId)) {
+            gruposPorTienda.set(item.tiendaId, []);
         }
-    );
+        gruposPorTienda.get(item.tiendaId).push(item);
+    });
 
+    const tiendasPedido = [];
 
-    // =================================================
-    // VALIDAR UBICACIÓN DEL CLIENTE
-    // =================================================
+    for (const [tiendaId, productosTienda] of gruposPorTienda.entries()) {
+        const tienda = tiendasDisponibles.find(item => item.id === tiendaId);
+        if (!tienda) {
+            console.warn("⚠️ MOTI GO: tienda del carrito no encontrada:", tiendaId);
+            return 0;
+        }
 
-    const latCliente =
-        Number(userLat);
+        const latitud = Number(tienda.latitud);
+        const longitud = Number(tienda.longitud);
 
+        if (!Number.isFinite(latitud) || !Number.isFinite(longitud)) {
+            console.warn("⚠️ MOTI GO: tienda sin coordenadas válidas:", tiendaId);
+            return 0;
+        }
 
-    const lngCliente =
-        Number(userLng);
-
-
-    if (
-        !Number.isFinite(latCliente) ||
-        !Number.isFinite(lngCliente)
-    ) {
-
-        console.warn(
-            "⚠️ MOTI GO: no hay ubicación válida para calcular entrega."
+        const subtotal = productosTienda.reduce((total, item) =>
+            total + Number(item.precio || 0) * Number(item.cantidad || 0), 0
         );
 
-
-        return 0;
-
+        tiendasPedido.push({
+            id: tiendaId,
+            nombre: tienda.nombre || "Tienda",
+            latitud,
+            longitud,
+            subtotal,
+            comisionTiendaPorcentaje: tienda.comisionTiendaPorcentaje
+        });
     }
 
-
-    // =================================================
-    // VALIDAR TIENDAS
-    // =================================================
-
-    if (
-        !tiendasPedido.length
-    ) {
-
-        return 0;
-
-    }
-
-
-    // =================================================
-    // CONSTRUIR RUTA
-    //
-    // CLIENTE → TIENDAS → CLIENTE
-    // =================================================
-
+    // Mantener el mismo orden de ruta usado en moti-go-pedido.js:
+    // destino de entrega → tiendas del pedido → destino de entrega.
     const puntosRuta = [
-
-        {
-
-            lat:
-                latCliente,
-
-            lng:
-                lngCliente
-
-        }
-
+        { latitud: Number(destino.latitud), longitud: Number(destino.longitud) },
+        ...tiendasPedido.map(tienda => ({
+            latitud: tienda.latitud,
+            longitud: tienda.longitud
+        })),
+        { latitud: Number(destino.latitud), longitud: Number(destino.longitud) }
     ];
 
-
-    tiendasPedido.forEach(
-        tienda => {
-
-            if (
-                Number.isFinite(
-                    tienda.latitud
-                ) &&
-                Number.isFinite(
-                    tienda.longitud
-                )
-            ) {
-
-                puntosRuta.push({
-
-                    lat:
-                        tienda.latitud,
-
-                    lng:
-                        tienda.longitud
-
-                });
-
-            }
-
-        }
-    );
-
-
-    puntosRuta.push({
-
-        lat:
-            latCliente,
-
-        lng:
-            lngCliente
-
-    });
-
-
-    // =================================================
-    // CALCULAR DISTANCIA TOTAL
-    // =================================================
-
-    let distanciaKm =
-        0;
-
-
-    for (
-        let i = 0;
-        i < puntosRuta.length - 1;
-        i++
-    ) {
-
-        distanciaKm +=
-            calcularDistanciaKm(
-
-                puntosRuta[i].lat,
-                puntosRuta[i].lng,
-
-                puntosRuta[i + 1].lat,
-                puntosRuta[i + 1].lng
-
-            );
-
-    }
-
-
-    console.log(
-        "📍 MOTI GO: distancia estimada del carrito:",
-        distanciaKm
-    );
-
-
-    // =================================================
-    // CONSTRUIR TIENDAS PARA EL MOTOR
-    // =================================================
-
-    const tiendasParaMotor =
-        tiendasPedido.map(
-            tienda => {
-
-                const subtotal =
-                    itemsCarrito
-                        .filter(
-                            item =>
-                                item.tiendaId ===
-                                tienda.id
-                        )
-                        .reduce(
-                            (
-                                total,
-                                item
-                            ) => {
-
-                                return (
-                                    total +
-                                    (
-                                        Number(
-                                            item.precio || 0
-                                        ) *
-                                        Number(
-                                            item.cantidad || 0
-                                        )
-                                    )
-                                );
-
-                            },
-                            0
-                        );
-
-
-                return {
-
-                    id:
-                        tienda.id,
-
-                    nombre:
-                        tienda.nombre,
-
-                    subtotal:
-                        subtotal
-
-                };
-
-            }
+    let distanciaKm = 0;
+    for (let i = 0; i < puntosRuta.length - 1; i++) {
+        distanciaKm += calcularDistanciaKm(
+            puntosRuta[i].latitud,
+            puntosRuta[i].longitud,
+            puntosRuta[i + 1].latitud,
+            puntosRuta[i + 1].longitud
         );
-
-
-    // =================================================
-    // OBTENER CONFIGURACIÓN
-    // =================================================
-
-    let configuracion = {
-
-        tarifaBase:
-            8,
-
-        precioKm:
-            2,
-
-        tiendaAdicional:
-            4,
-
-        minimoRepartidor:
-            10,
-
-        maximoRepartidor:
-            60
-
-    };
-
-
-    try {
-
-        const configuracionRef =
-            doc(
-                db,
-                "configuracion",
-                "motigo"
-            );
-
-
-        const configuracionSnap =
-            await getDoc(
-                configuracionRef
-            );
-
-
-        if (
-            configuracionSnap.exists()
-        ) {
-
-            configuracion = {
-
-                ...configuracion,
-
-                ...configuracionSnap.data()
-
-            };
-
-        }
-
-    }
-    catch (error) {
-
-        console.warn(
-            "⚠️ MOTI GO: no se pudo cargar configuración de tarifa. Se usarán valores base.",
-            error
-        );
-
     }
 
-
-    // =================================================
-    // CALCULAR TARIFA
-    // =================================================
-
-    const resultado =
-    calcularTarifaEntrega({
-
-        distanciaKm:
+    if (!Number.isFinite(distanciaKm) || distanciaKm < 0 || distanciaKm > 100) {
+        console.error("❌ MOTI GO: distancia de cotización inválida:", {
             distanciaKm,
+            destino,
+            tiendasPedido
+        });
+        return 0;
+    }
 
-        numeroTiendas:
-            tiendasParaMotor.length,
-
-        configuracion:
-            configuracion
-
+    const resultado = await calcularComisionesPedido({
+        distanciaKm,
+        tiendas: tiendasPedido.map(tienda => ({
+            id: tienda.id,
+            nombre: tienda.nombre,
+            subtotal: tienda.subtotal,
+            comisionTiendaPorcentaje: tienda.comisionTiendaPorcentaje
+        })),
+        esFundador: false
     });
 
+    const monto = Number(resultado?.tarifaEntrega?.monto) || 0;
 
-    console.log(
-        "💰 MOTI GO: tarifa estimada del carrito:",
-        resultado
-    );
+    console.log("💰 MOTI GO: tarifa estimada del carrito (mismo motor y destino de revisión):", {
+        destino,
+        distanciaKm: Number(distanciaKm.toFixed(2)),
+        numeroTiendas: tiendasPedido.length,
+        monto
+    });
 
-
-    return Number(
-        resultado?.monto ||
-        0
-    );
+    return monto;
 
 }
 
