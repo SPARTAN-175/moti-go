@@ -128,13 +128,12 @@ async function actualizarUbicacionAhora() {
         actualizadoEn: serverTimestamp()
     });
 
+    // Las reglas actuales de Firestore permiten al repartidor actualizar
+    // latitud, longitud y actualizadoEn. No enviar campos de telemetría aquí.
     await updateDoc(doc(db, "usuarios", uid), {
         latitud: lat,
         longitud: lng,
-        precision,
-        rumbo,
-        velocidad,
-        ubicacionActualizadaEn: new Date()
+        actualizadoEn: new Date()
     });
 
     ultimaActualizacion = Date.now();
