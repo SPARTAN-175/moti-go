@@ -797,7 +797,10 @@ service cloud.firestore {
           && currentUser().data.verificado == true
           && currentUser().data.estadoServicio == "disponible"
           && resource.data.estado == "sin_repartidor"
-          && resource.data.repartidorId == null
+          // Algunos pedidos sin candidato no tienen repartidorId creado;
+          // otros guardan null. Ambos casos son válidos mientras no exista
+          // una asignación previa.
+          && (!resource.data.keys().hasAny(["repartidorId"]) || resource.data.repartidorId == null)
           && request.resource.data.estado == "asignado"
           && request.resource.data.repartidorId == request.auth.uid
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
