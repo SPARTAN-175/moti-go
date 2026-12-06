@@ -2924,6 +2924,12 @@ function renderizarPedidosDisponibles(
             "pedidosContainer"
         );
 
+    // Las tarjetas de lista de espera se insertan desde moti-go-repartidor.js.
+    // Conservamos esos nodos porque este renderizador reemplaza el HTML normal.
+    const tarjetasListaEspera = container
+        ? Array.from(container.querySelectorAll(".moti-go-lista-espera-card"))
+        : [];
+
         // =================================================
     // CONTADOR
     // =================================================
@@ -3039,6 +3045,7 @@ function renderizarPedidosDisponibles(
 
         `;
 
+        tarjetasListaEspera.forEach(tarjeta => container.appendChild(tarjeta));
         return;
     }
 
@@ -3182,6 +3189,9 @@ function renderizarPedidosDisponibles(
                 }
             )
             .join("");
+
+    // Reinsertar las oportunidades después de los pedidos normales.
+    tarjetasListaEspera.forEach(tarjeta => container.appendChild(tarjeta));
 
 }
 

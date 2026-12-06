@@ -2361,6 +2361,12 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                 });
                 console.log("MOTI GO LISTA: pedido registrado correctamente", pedido.id);
                 if (listenerListaEsperaCliente) listenerListaEsperaCliente();
+
+                // La búsqueda normal terminó sin candidatos. Retiramos su overlay
+                // para que no quede detrás del estado de lista de espera.
+                const panelBuscando = document.getElementById("motiGoBuscandoRepartidor");
+                if (panelBuscando) panelBuscando.remove();
+
                 panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Tu solicitud está disponible para repartidores cercanos. Te avisaremos aquí cuando uno la acepte.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
                 panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => panel.remove());
                 listenerListaEsperaCliente = onSnapshot(waitRef, snapshot => {
