@@ -753,26 +753,10 @@ function escucharListaEsperaMandaditos() {
             if (cambio.type === "added" || cambio.type === "modified") {
                 if (solicitudesListaRechazadas.has(solicitud.id)) return;
                 try {
-                    // La lista de espera no es la fuente definitiva del estado del pedido.
-                    // Antes de mostrar una solicitud, validar el pedido original para
-                    // impedir que solicitudes antiguas/canceladas reaparezcan al repartidor.
-                    const pedidoOriginalSnap = await getDoc(doc(db, "pedidos", solicitud.pedidoId || solicitud.id));
-                    if (!pedidoOriginalSnap.exists()) {
-                        limpiarSolicitud(solicitud.id);
-                        console.warn("MOTI GO LISTA: solicitud ignorada porque el pedido original ya no existe", solicitud.id);
-                        return;
-                    }
-
-                    const pedidoOriginal = pedidoOriginalSnap.data() || {};
-                    if (pedidoOriginal.estado !== "sin_repartidor" || pedidoOriginal.canceladoPor === "cliente" || pedidoOriginal.canceladoEn) {
-                        limpiarSolicitud(solicitud.id);
-                        console.log("MOTI GO LISTA: solicitud retirada; el pedido original ya no está disponible", solicitud.id, {
-                            estadoPedido: pedidoOriginal.estado,
-                            canceladoPor: pedidoOriginal.canceladoPor || null
-                        });
-                        return;
-                    }
-
+                    // No leer aquí el pedido original: las reglas de Firestore
+                    // reservan esa lectura al cliente, al administrador o al repartidor
+                    // ya asignado. La solicitud disponible es la fuente de la bandeja;
+                    // la aceptación se valida de forma atómica mediante las reglas.
                     const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
                     if (!perfilSnap.exists()) return;
                     const perfil = perfilSnap.data();
