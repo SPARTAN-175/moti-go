@@ -152,7 +152,8 @@ let configuracionMOTI = {
     minimoRepartidor: 10,
     maximoRepartidor: 60,
     comisionTiendaPorcentaje: 10,
-    comisionFundadorPorcentaje: 100
+    comisionFundadorPorcentaje: 100,
+    listaEsperaMandaditosActiva: false
 };
 
 
@@ -11003,6 +11004,18 @@ function mostrarConfigEntregas(
         </div>
 
 
+        <div style="margin-top:22px;padding:16px;border:1px solid #d9e0ea;border-radius:12px">
+            <label for="listaEsperaMandaditosActiva" style="display:flex;align-items:center;gap:10px;font-weight:700">
+                <input id="listaEsperaMandaditosActiva" type="checkbox" ${configuracionMOTI.listaEsperaMandaditosActiva === true ? "checked" : ""}>
+                Activar lista de espera de Mandaditos
+            </label>
+            <small style="display:block;margin-top:8px">Si está activa, el cliente podrá registrar su pedido existente cuando no haya repartidores disponibles. Desactivarla no elimina solicitudes ya registradas.</small>
+            <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                <button id="btnGuardarListaEspera" class="btn-primary" type="button">Guardar estado de lista de espera</button>
+                <span id="estadoListaEspera" class="save-status">${configuracionMOTI.listaEsperaMandaditosActiva === true ? "Activada" : "Desactivada"}</span>
+            </div>
+        </div>
+
         <div class="config-actions">
 
             <span
@@ -11026,6 +11039,33 @@ function mostrarConfigEntregas(
 
 
     configurarGuardarTarifas();
+
+    const botonLista = document.getElementById("btnGuardarListaEspera");
+    if (botonLista && !botonLista.dataset.configurado) {
+        botonLista.dataset.configurado = "true";
+        botonLista.addEventListener("click", async () => {
+            const estado = document.getElementById("estadoListaEspera");
+            const checkbox = document.getElementById("listaEsperaMandaditosActiva");
+            botonLista.disabled = true;
+            if (estado) estado.textContent = "Guardando...";
+            try {
+                const activa = checkbox?.checked === true;
+                await setDoc(doc(db, "configuracion", "motigo"), {
+                    listaEsperaMandaditosActiva: activa,
+                    listaEsperaMandaditosActualizadaEn: serverTimestamp(),
+                    listaEsperaMandaditosActualizadaPor: auth.currentUser?.uid || null
+                }, { merge: true });
+                configuracionMOTI.listaEsperaMandaditosActiva = activa;
+                if (estado) estado.textContent = activa ? "Activada" : "Desactivada";
+            } catch (error) {
+                console.error("Error guardando estado de lista de espera", error);
+                if (estado) estado.textContent = "No se pudo guardar";
+                alert("No se pudo guardar el estado de la lista de espera. Revisa la conexión.");
+            } finally {
+                botonLista.disabled = false;
+            }
+        });
+    }
 
 }
 
