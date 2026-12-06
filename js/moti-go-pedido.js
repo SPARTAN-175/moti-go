@@ -2321,7 +2321,7 @@ async function ofrecerListaEsperaMandaditos(pedido) {
 
         const panel = document.createElement("div");
         panel.id = "motiGoListaEsperaInvitacion";
-        panel.style.cssText = "position:fixed;inset:0;z-index:10050;background:#0009;display:grid;place-items:center;padding:18px;";
+        panel.style.cssText = "position:fixed;inset:0;z-index:100010;background:#0009;display:grid;place-items:center;padding:18px;";
         panel.innerHTML = `
           <div style="background:#fff;color:#172033;border-radius:18px;padding:22px;max-width:420px;width:100%;box-shadow:0 16px 50px #0004">
             <h3 style="margin:0 0 10px">¿Quieres entrar a la lista de espera?</h3>
@@ -2334,7 +2334,11 @@ async function ofrecerListaEsperaMandaditos(pedido) {
         document.body.appendChild(panel);
         console.log("MOTI GO LISTA: invitación visible para el cliente", pedido.id);
 
-        panel.querySelector("#motiGoListaNo").addEventListener("click", () => panel.remove());
+        panel.querySelector("#motiGoListaNo").addEventListener("click", () => {
+            panel.remove();
+            // La búsqueda ya terminó sin repartidor; no dejar el modal "Buscando" activo.
+            document.getElementById("motiGoBuscandoRepartidor")?.remove();
+        });
         panel.querySelector("#motiGoListaSi").addEventListener("click", async event => {
             const boton = event.currentTarget;
             boton.disabled = true;
@@ -2360,6 +2364,8 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                     actualizadoEn: serverTimestamp()
                 });
                 console.log("MOTI GO LISTA: pedido registrado correctamente", pedido.id);
+                // Quitar el modal de búsqueda que tiene z-index inferior y ya no representa el estado real.
+                document.getElementById("motiGoBuscandoRepartidor")?.remove();
                 if (listenerListaEsperaCliente) listenerListaEsperaCliente();
                 panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Tu solicitud está disponible para repartidores cercanos. Te avisaremos aquí cuando uno la acepte.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
                 panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => panel.remove());
