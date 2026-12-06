@@ -2128,12 +2128,19 @@ function renderizarProducto(
         estado === "no_disponible";
 
 
+    // Una vez que el producto deja de estar pendiente, queda verificado.
+    // No permitimos alternar su estado después de marcarlo.
+    const productoVerificado =
+        estado !== "pendiente" || producto.inventarioProcesado === true;
+
     const claseEstado =
         disponible
             ? "disponible"
             : noDisponible
                 ? "no-disponible"
                 : "";
+
+    const claseBloqueo = productoVerificado ? " producto-verificado" : "";
 
 
     const nombre =
@@ -2180,8 +2187,9 @@ function renderizarProducto(
     return `
 
         <div
-            class="producto-item ${claseEstado}"
+            class="producto-item ${claseEstado}${claseBloqueo}"
             data-tienda-index="${tiendaIndice}"
+            style="${productoVerificado ? 'opacity:.62;filter:grayscale(1);background:#f1f3f5;' : ''}"
             data-producto-index="${productoIndice}"
         >
 
@@ -2224,7 +2232,8 @@ function renderizarProducto(
                 class="producto-estado"
                 data-tienda-index="${tiendaIndice}"
                 data-producto-index="${productoIndice}"
-                title="${etiqueta}"
+                title="${productoVerificado ? 'Producto verificado; ya no se puede modificar' : etiqueta}"
+                ${productoVerificado ? 'disabled aria-disabled="true" style="opacity:.45;cursor:not-allowed;pointer-events:none;"' : ''}
             >
 
                 <span class="material-symbols-outlined">
@@ -2344,6 +2353,11 @@ async function cambiarDisponibilidadProducto(
 
     }
 
+    const estadoGuardado = producto.estadoCompra || producto.estado || "pendiente";
+    if (estadoGuardado !== "pendiente" || producto.inventarioProcesado === true) {
+        console.warn("MOTI GO: producto ya verificado; se bloquea cualquier cambio.", producto.nombre);
+        return;
+    }
 
     const estadoActual =
         producto.estadoCompra ||
