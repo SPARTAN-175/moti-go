@@ -2278,6 +2278,11 @@ function renderizarRepartidores() {
                 </strong>
             </div>
 
+            <div class="admin-summary">
+                <span>Pendientes de verificación</span>
+                <strong>${repartidoresActuales.filter(r => r.verificado !== true).length}</strong>
+            </div>
+
         </div>
 
 
@@ -2337,6 +2342,14 @@ function renderizarRepartidores() {
                     Suspendidos
                 </button>
 
+                <button
+                    class="admin-filter"
+                    data-filtro-repartidor="pendientes"
+                    type="button"
+                >
+                    Pendientes de verificación
+                </button>
+
             </div>
 
 
@@ -2393,6 +2406,9 @@ function renderizarRepartidores() {
                         return false;
                     }
 
+                    if (filtro === "pendientes" && repartidor.verificado === true) {
+                        return false;
+                    }
 
                     const nombre =
                         String(
@@ -3246,6 +3262,10 @@ const totalGenerado =
                         }
                     </span>
 
+                    <span class="admin-status ${repartidor.verificado === true ? "activa" : "suspendida"}">
+                        ${repartidor.verificado === true ? "Verificado" : "Pendiente de verificación"}
+                    </span>
+
                 </div>
 
 
@@ -3457,10 +3477,14 @@ const totalGenerado =
 
             <div class="admin-card-actions">
 
+    ${repartidor.verificado === true ? "" : `
+    <button type="button" class="admin-button-primary" data-verificar-repartidor="${escaparHTMLAdmin(repartidor.id)}">✓ Verificar repartidor</button>
+    `}
+
     <button
         type="button"
         class="admin-button-primary"
-        data-admin-repartidor="${repartidor.id}"
+        data-admin-repartidor="${escaparHTMLAdmin(repartidor.id)}"
     >
         Administrar
     </button>
@@ -3495,6 +3519,19 @@ const totalGenerado =
 }
 
 function configurarBotonesRepartidores() {
+
+    document.querySelectorAll("[data-verificar-repartidor]").forEach(boton => {
+        boton.addEventListener("click", async () => {
+            const uid = boton.dataset.verificarRepartidor;
+            const repartidor = repartidoresActuales.find(r => r.id === uid);
+            if (!repartidor || repartidor.verificado === true) return;
+            const nombre = repartidor.nombre || repartidor.email || "este repartidor";
+            if (!confirm(`¿Confirmas que revisaste los datos y documentos de ${nombre} y deseas verificar su cuenta?`)) return;
+            boton.disabled = true;
+            boton.textContent = "Verificando...";
+            await verificarRepartidorAdmin(uid);
+        });
+    });
 
     document
         .querySelectorAll(
@@ -4053,6 +4090,24 @@ function configurarBotonesClientes() {
 }
 
 
+async function verificarRepartidorAdmin(uid) {
+    try {
+        await updateDoc(doc(db, "usuarios", uid), {
+            verificado: true,
+            estado: "activo",
+            verificadoEn: serverTimestamp(),
+            verificadoPor: auth.currentUser?.uid || null
+        });
+        mostrarNotificacion("Repartidor verificado correctamente. Ya podrá recibir solicitudes cuando esté disponible.", "exito");
+        return true;
+    } catch (error) {
+        console.error("Error verificando repartidor:", error);
+        mostrarNotificacion("No se pudo verificar al repartidor. Revisa los permisos de administrador.", "error");
+        return false;
+    }
+}
+
+
 /* =========================================================
    MODAL USUARIO
 ========================================================= */
@@ -4465,6 +4520,11 @@ function abrirModalUsuario(
                 ${
                     tipo === "repartidor"
                         ? `
+                            <div class="admin-detail-section">
+                                <h3>Verificación del repartidor</h3>
+                                <p>${usuario.verificado === true ? "Esta cuenta ya está verificada." : "Esta cuenta todavía no está verificada y no puede recibir solicitudes de la lista de espera."}</p>
+                                ${usuario.verificado === true ? `<span class="admin-status activa">Verificado</span>` : `<button type="button" id="btnVerificarRepartidorModal" class="admin-button-primary">✓ Verificar cuenta</button>`}
+                            </div>
 
                             <!-- =====================
                                  OPERACIÓN
@@ -4816,6 +4876,16 @@ function abrirModalUsuario(
         }
     );
 
+
+    document.getElementById("btnVerificarRepartidorModal")?.addEventListener("click", async () => {
+        if (tipo !== "repartidor" || usuario.verificado === true) return;
+        const nombre = usuario.nombre || usuario.email || "este repartidor";
+        if (!confirm(`¿Confirmas que revisaste los datos y documentos de ${nombre} y deseas verificar su cuenta?`)) return;
+        const boton = document.getElementById("btnVerificarRepartidorModal");
+        if (boton) { boton.disabled = true; boton.textContent = "Verificando..."; }
+        const ok = await verificarRepartidorAdmin(usuario.id);
+        if (ok) modal.remove();
+    });
 
     // =====================================================
     // CERRAR MODAL
