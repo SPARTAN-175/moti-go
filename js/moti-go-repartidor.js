@@ -753,10 +753,9 @@ function escucharListaEsperaMandaditos() {
             if (cambio.type === "added" || cambio.type === "modified") {
                 if (solicitudesListaRechazadas.has(solicitud.id)) return;
                 try {
-                    // No leer aquí el pedido original: las reglas de Firestore
-                    // reservan esa lectura al cliente, al administrador o al repartidor
-                    // ya asignado. La solicitud disponible es la fuente de la bandeja;
-                    // la aceptación se valida de forma atómica mediante las reglas.
+                    // No leer pedidos/{pedidoId} desde el perfil repartidor:
+                    // las reglas reservan ese documento al cliente y al repartidor asignado.
+                    // La bandeja se controla con listaEsperaMandaditos.estado.
                     const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
                     if (!perfilSnap.exists()) return;
                     const perfil = perfilSnap.data();
