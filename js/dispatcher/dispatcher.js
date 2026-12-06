@@ -46,8 +46,9 @@ const TIEMPO_ESPERA =
 // ESTADO
 // =====================================================
 
-let dispatcherActivo =
-    false;
+// Cada pedido tiene su propio dispatcher. Un pedido no debe bloquear
+// la búsqueda de otros clientes al mismo tiempo.
+const dispatchersActivos = new Set();
 
 
 // =====================================================
@@ -515,30 +516,19 @@ export async function iniciarDispatcher(
 
 ) {
 
-    if (
-        dispatcherActivo
-    ) {
+    const pedidoIdDispatcher = pedido?.id;
 
-        console.warn(
-            "⚠️ MOTI GO: ya existe un dispatcher activo."
-        );
-
-
-        return {
-
-            asignado:
-                false,
-
-            motivo:
-                "dispatcher_activo"
-
-        };
-
+    if (!pedidoIdDispatcher) {
+        console.error("MOTI GO: no se puede iniciar dispatcher sin ID de pedido.");
+        return { asignado: false, motivo: "pedido_sin_id" };
     }
 
+    if (dispatchersActivos.has(pedidoIdDispatcher)) {
+        console.warn("MOTI GO: ya existe un dispatcher para este mismo pedido.", pedidoIdDispatcher);
+        return { asignado: false, motivo: "dispatcher_activo" };
+    }
 
-    dispatcherActivo =
-        true;
+    dispatchersActivos.add(pedidoIdDispatcher);
 
 
     console.log("");
@@ -805,10 +795,7 @@ export async function iniciarDispatcher(
 
     }
     finally {
-
-        dispatcherActivo =
-            false;
-
+        dispatchersActivos.delete(pedidoIdDispatcher);
     }
 
 }
