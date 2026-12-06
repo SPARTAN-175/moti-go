@@ -751,7 +751,7 @@ function escucharListaEsperaMandaditos() {
         snapshot.docChanges().forEach(async cambio => {
             const solicitud = { id: cambio.doc.id, ...cambio.doc.data(), esListaEspera: true };
             if (cambio.type === "added" || cambio.type === "modified") {
-                if (solicitudesListaRechazadas.has(solicitud.id)) continue;
+                if (solicitudesListaRechazadas.has(solicitud.id)) return;
                 try {
                     const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
                     if (!perfilSnap.exists()) return;
