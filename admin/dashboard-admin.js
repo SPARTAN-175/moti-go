@@ -10745,6 +10745,11 @@ function prepararConfiguracion() {
 
     configurarNavegacionConfiguracion();
 
+    // Renderizar Entregas al entrar a Configuración.
+    // El HTML inicial es estático y no contiene el interruptor de lista de espera;
+    // esta llamada inserta el formulario dinámico completo desde el primer acceso.
+    renderizarSubconfiguracion("entregas");
+
 }
 
 
