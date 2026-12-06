@@ -108,12 +108,13 @@ function escucharEstadoRepartidor() {
                 const viajeActivo =
                     datos.viajeActivo;
 
-                if (datos.estadoServicio === "disponible" && datos.verificado === true) {
+                // Los repartidores verificados escuchan la lista incluso si están ocupados.
+                // La aceptación sigue bloqueada mientras exista un viaje activo.
+                if (datos.verificado === true && datos.tipo === "repartidor") {
                     if (!listenerListaEspera) escucharListaEsperaMandaditos();
                 } else if (listenerListaEspera) {
                     listenerListaEspera();
                     listenerListaEspera = null;
-                    // No dejar tarjetas de lista de espera visibles cuando el repartidor está ocupado.
                     for (const [id, solicitudActiva] of solicitudesActivas.entries()) {
                         if (solicitudActiva.overlay?.dataset?.listaEspera === "true") limpiarSolicitud(id);
                     }
@@ -746,13 +747,16 @@ function escucharListaEsperaMandaditos() {
                     const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
                     if (!perfilSnap.exists()) return;
                     const perfil = perfilSnap.data();
-                    if (perfil.tipo !== "repartidor" || perfil.verificado !== true || perfil.estadoServicio !== "disponible" || pedidoActual) return;
+                    if (perfil.tipo !== "repartidor" || perfil.verificado !== true) return;
                     const gpsSnap = await rtdbGet(rtdbRef(rtdb, `ubicacionesRepartidores/${usuarioRepartidor.uid}`));
                     if (!gpsSnap.exists()) return;
                     const gps = gpsSnap.val() || {};
                     if (gps.activo !== true) return;
                     const distancia = distanciaMetrosMotiGo(Number(gps.latitud), Number(gps.longitud), Number(solicitud.puntoRecogida?.latitud), Number(solicitud.puntoRecogida?.longitud));
-                    if (Number.isFinite(distancia) && distancia <= 5000) mostrarSolicitudListaEspera(solicitud);
+                    if (Number.isFinite(distancia) && distancia <= 5000) {
+                        const ocupado = perfil.estadoServicio !== "disponible" || Boolean(perfil.viajeActivo) || Boolean(pedidoActual);
+                        mostrarSolicitudListaEspera(solicitud, ocupado);
+                    }
                 } catch (errorGPS) {
                     console.warn("MOTI GO: no se pudo validar cercanía de solicitud", errorGPS);
                 }
@@ -773,8 +777,9 @@ function distanciaMetrosMotiGo(lat1, lon1, lat2, lon2) {
     return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function mostrarSolicitudListaEspera(solicitud) {
-    if (!solicitud?.id || solicitudesActivas.has(solicitud.id) || pedidoActual) return;
+function mostrarSolicitudListaEspera(solicitud, ocupadoPorPerfil = false) {
+    if (!solicitud?.id || solicitudesActivas.has(solicitud.id)) return;
+    const ocupado = ocupadoPorPerfil || Boolean(pedidoActual);
     const overlay = document.createElement("div");
     overlay.className = "moti-go-solicitud-overlay";
     overlay.dataset.pedidoId = solicitud.id;
@@ -784,12 +789,13 @@ function mostrarSolicitudListaEspera(solicitud) {
         <div class="moti-go-solicitud-cabecera"><div class="moti-go-solicitud-icono">🚚</div><div><span class="moti-go-solicitud-etiqueta">LISTA DE ESPERA</span><div class="moti-go-solicitud-titulo">Mandadito disponible</div></div></div>
         <div class="moti-go-solicitud-destino"><small>RECOGIDA</small><strong>${escaparHTML(solicitud.localidadRecogida || "Punto de recogida cercano")}</strong></div>
         <div class="moti-go-solicitud-resumen"><div class="moti-go-solicitud-resumen-item"><small>Tiendas</small><strong>${Number(solicitud.cantidadTiendas || 1)}</strong></div><div class="moti-go-solicitud-resumen-item"><small>Tu ganancia</small><strong>$${Number(solicitud.gananciaRepartidor || 0).toFixed(2)}</strong></div><div class="moti-go-solicitud-resumen-item"><small>Distancia</small><strong>${Number(solicitud.distanciaKm || 0).toFixed(1)} km</strong></div></div>
-        <p>El destino y los detalles del pedido se mostrarán después de aceptar.</p>
-        <div class="moti-go-solicitud-botones"><button type="button" class="moti-go-btn-aceptar" data-accion="aceptar">Aceptar mandadito</button></div>
+        <p>${ocupado ? "Tienes un viaje activo. Puedes ver esta oportunidad, pero podrás aceptarla cuando termines tu viaje." : "El destino y los detalles del pedido se mostrarán después de aceptar."}</p>
+        <div class="moti-go-solicitud-botones">${ocupado ? '<button type="button" disabled style="opacity:.55;cursor:not-allowed">Disponible al terminar tu viaje</button>' : '<button type="button" class="moti-go-btn-aceptar" data-accion="aceptar">Aceptar mandadito</button>'}</div>
       </div>`;
     document.body.appendChild(overlay);
     agregarEstilosSolicitud();
-    overlay.querySelector('[data-accion="aceptar"]').addEventListener("click", () => aceptarPedido(solicitud));
+    const botonAceptar = overlay.querySelector('[data-accion="aceptar"]');
+    if (botonAceptar) botonAceptar.addEventListener("click", () => aceptarPedido(solicitud));
     solicitudesActivas.set(solicitud.id, { overlay, intervalo: null });
 }
 
@@ -1498,6 +1504,10 @@ async function aceptarPedido(
 
         if (datosRepartidor.tipo !== "repartidor") {
             throw new Error("La cuenta autenticada no tiene perfil de repartidor.");
+        }
+
+        if (pedido.esListaEspera === true && (datosRepartidor.estadoServicio !== "disponible" || datosRepartidor.viajeActivo)) {
+            throw new Error("Tienes un viaje activo. Podrás aceptar este mandadito cuando termines.");
         }
 
         const esFundador = datosRepartidor.esFundador === true;

@@ -2289,14 +2289,32 @@ async function obtenerRepartidoresParaMotorMotiGo() {
 // =====================================================
 
 async function ofrecerListaEsperaMandaditos(pedido) {
-    if (!pedido?.id || !auth.currentUser) return;
+    if (!pedido?.id || !auth.currentUser) {
+        console.warn("MOTI GO LISTA: no se ofrece invitación; falta pedido o sesión.", { pedidoId: pedido?.id || null, autenticado: Boolean(auth.currentUser) });
+        return;
+    }
 
+    console.log("MOTI GO LISTA: preparando invitación al cliente", pedido.id);
     try {
         const configSnap = await getDoc(doc(db, "configuracion", "motigo"));
-        if (!configSnap.exists() || configSnap.data().listaEsperaMandaditosActiva !== true) return;
+        if (!configSnap.exists()) {
+            console.warn("MOTI GO LISTA: no existe configuracion/motigo.");
+            return;
+        }
+        if (configSnap.data().listaEsperaMandaditosActiva !== true) {
+            console.info("MOTI GO LISTA: función desactivada en configuración.");
+            return;
+        }
 
         const pedidoSnap = await getDoc(doc(db, "pedidos", pedido.id));
-        if (!pedidoSnap.exists() || pedidoSnap.data().estado !== "sin_repartidor") return;
+        if (!pedidoSnap.exists()) {
+            console.warn("MOTI GO LISTA: no existe el pedido al verificarlo", pedido.id);
+            return;
+        }
+        if (pedidoSnap.data().estado !== "sin_repartidor") {
+            console.warn("MOTI GO LISTA: el pedido no está en estado sin_repartidor", pedidoSnap.data().estado);
+            return;
+        }
 
         const anterior = document.getElementById("motiGoListaEsperaInvitacion");
         if (anterior) anterior.remove();
@@ -2314,6 +2332,7 @@ async function ofrecerListaEsperaMandaditos(pedido) {
             </div>
           </div>`;
         document.body.appendChild(panel);
+        console.log("MOTI GO LISTA: invitación visible para el cliente", pedido.id);
 
         panel.querySelector("#motiGoListaNo").addEventListener("click", () => panel.remove());
         panel.querySelector("#motiGoListaSi").addEventListener("click", async event => {
@@ -2340,6 +2359,7 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                     creadoEn: serverTimestamp(),
                     actualizadoEn: serverTimestamp()
                 });
+                console.log("MOTI GO LISTA: pedido registrado correctamente", pedido.id);
                 if (listenerListaEsperaCliente) listenerListaEsperaCliente();
                 panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Tu solicitud está disponible para repartidores cercanos. Te avisaremos aquí cuando uno la acepte.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
                 panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => panel.remove());
