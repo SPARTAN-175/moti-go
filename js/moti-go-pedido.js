@@ -14,11 +14,14 @@ import {
     where,
     runTransaction,
     getDoc,
-    setDoc
+    setDoc,
+    onSnapshot
 } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 import { ref as rtdbRef, get as rtdbGet }
 from "https://www.gstatic.com/firebasejs/12.0.0/firebase-database.js";
+
+let listenerListaEsperaCliente = null;
 
 // =====================================================
 // MOTOR DE ASIGNACIÓN MOTI GO
@@ -2324,7 +2327,8 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                     latitud: Number(tienda.latitud),
                     longitud: Number(tienda.longitud)
                 };
-                await setDoc(doc(db, "listaEsperaMandaditos", pedido.id), {
+                const waitRef = doc(db, "listaEsperaMandaditos", pedido.id);
+                await setDoc(waitRef, {
                     pedidoId: pedido.id,
                     clienteId: auth.currentUser.uid,
                     estado: "disponible",
@@ -2336,8 +2340,20 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                     creadoEn: serverTimestamp(),
                     actualizadoEn: serverTimestamp()
                 });
-                panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Te avisaremos en esta pantalla cuando un repartidor acepte tu pedido.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
+                if (listenerListaEsperaCliente) listenerListaEsperaCliente();
+                panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Tu solicitud está disponible para repartidores cercanos. Te avisaremos aquí cuando uno la acepte.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
                 panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => panel.remove());
+                listenerListaEsperaCliente = onSnapshot(waitRef, snapshot => {
+                    if (!snapshot.exists()) return;
+                    const datosEspera = snapshot.data();
+                    if (datosEspera.estado !== "asignado") return;
+                    panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>¡Tu repartidor aceptó!</h3><p>${String(datosEspera.repartidorNombre || "Un repartidor").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))} ya aceptó tu mandadito. Revisa el seguimiento de tu pedido.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
+                    panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => {
+                        panel.remove();
+                        if (listenerListaEsperaCliente) listenerListaEsperaCliente();
+                        listenerListaEsperaCliente = null;
+                    });
+                }, errorEspera => console.error("MOTI GO: error escuchando confirmación de lista de espera", errorEspera));
             } catch (error) {
                 console.error("MOTI GO: no se pudo registrar en lista de espera", error);
                 boton.disabled = false;
@@ -4183,7 +4199,7 @@ if (
     // registrar sin_repartidor y mantener el mismo flujo de espera.
     iniciarDispatcher(pedidoCreado, []).then(resultadoDispatcher => {
         if (resultadoDispatcher?.motivo === "sin_candidatos") {
-            setTimeout(() => ofrecerListaEsperaMandaditos(pedidoCreado), 2500);
+            ofrecerListaEsperaMandaditos(pedidoCreado);
         }
     }).catch(error => console.error("MOTI GO: error cerrando búsqueda sin candidatos", error));
 
@@ -4269,12 +4285,14 @@ iniciarDispatcher(
             resultadoDispatcher
         );
 
-        if (
-            resultadoDispatcher &&
-            resultadoDispatcher.asignado !== true &&
-            ["sin_candidatos", "sin_respuesta"].includes(resultadoDispatcher.motivo)
-        ) {
-            setTimeout(() => ofrecerListaEsperaMandaditos(pedidoCreado), 2500);
+        if (resultadoDispatcher && resultadoDispatcher.asignado !== true) {
+            if (resultadoDispatcher.motivo === "sin_candidatos") {
+                // No había ningún repartidor elegible: ofrecer la lista inmediatamente.
+                ofrecerListaEsperaMandaditos(pedidoCreado);
+            } else if (resultadoDispatcher.motivo === "sin_respuesta") {
+                // Sí había repartidores, pero ninguno aceptó: conservar una breve pausa.
+                setTimeout(() => ofrecerListaEsperaMandaditos(pedidoCreado), 2500);
+            }
         }
 
     }

@@ -108,6 +108,17 @@ function escucharEstadoRepartidor() {
                 const viajeActivo =
                     datos.viajeActivo;
 
+                if (datos.estadoServicio === "disponible" && datos.verificado === true) {
+                    if (!listenerListaEspera) escucharListaEsperaMandaditos();
+                } else if (listenerListaEspera) {
+                    listenerListaEspera();
+                    listenerListaEspera = null;
+                    // No dejar tarjetas de lista de espera visibles cuando el repartidor está ocupado.
+                    for (const [id, solicitudActiva] of solicitudesActivas.entries()) {
+                        if (solicitudActiva.overlay?.dataset?.listaEspera === "true") limpiarSolicitud(id);
+                    }
+                }
+
 
                 // =================================================
                 // SIN VIAJE
@@ -130,10 +141,6 @@ function escucharEstadoRepartidor() {
 
                     pedidoActual =
                         null;
-
-                    if (datos.estadoServicio === "disponible" && !listenerListaEspera) {
-                        escucharListaEsperaMandaditos();
-                    }
 
                     return;
 
@@ -736,6 +743,10 @@ function escucharListaEsperaMandaditos() {
             const solicitud = { id: cambio.doc.id, ...cambio.doc.data(), esListaEspera: true };
             if (cambio.type === "added") {
                 try {
+                    const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
+                    if (!perfilSnap.exists()) return;
+                    const perfil = perfilSnap.data();
+                    if (perfil.tipo !== "repartidor" || perfil.verificado !== true || perfil.estadoServicio !== "disponible" || pedidoActual) return;
                     const gpsSnap = await rtdbGet(rtdbRef(rtdb, `ubicacionesRepartidores/${usuarioRepartidor.uid}`));
                     if (!gpsSnap.exists()) return;
                     const gps = gpsSnap.val() || {};
@@ -767,6 +778,7 @@ function mostrarSolicitudListaEspera(solicitud) {
     const overlay = document.createElement("div");
     overlay.className = "moti-go-solicitud-overlay";
     overlay.dataset.pedidoId = solicitud.id;
+    overlay.dataset.listaEspera = "true";
     overlay.innerHTML = `
       <div class="moti-go-solicitud-modal">
         <div class="moti-go-solicitud-cabecera"><div class="moti-go-solicitud-icono">🚚</div><div><span class="moti-go-solicitud-etiqueta">LISTA DE ESPERA</span><div class="moti-go-solicitud-titulo">Mandadito disponible</div></div></div>
