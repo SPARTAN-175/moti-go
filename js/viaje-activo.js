@@ -3328,7 +3328,7 @@ async function finalizarCompraTiendaActual() {
 
 
                         console.log(
-                            "📦 MOTI GO: compra registrada:",
+                            "📦 MOTI GO: preparando descuento de inventario:",
                             item.nombre,
                             {
 

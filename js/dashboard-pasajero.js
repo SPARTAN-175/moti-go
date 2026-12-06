@@ -10895,6 +10895,27 @@ await updateDoc(
     }
 );
 
+// Si el pedido estaba en lista de espera, retirarlo de las solicitudes
+// activas. Se conserva 7 días para trazabilidad y luego puede eliminarse
+// automáticamente mediante la política TTL de Firestore.
+try {
+    const esperaRef = doc(db, "listaEsperaMandaditos", pedido.id);
+    const esperaSnap = await getDoc(esperaRef);
+    if (esperaSnap.exists() && esperaSnap.data().clienteId === auth.currentUser?.uid && esperaSnap.data().estado === "disponible") {
+        await updateDoc(esperaRef, {
+            estado: "cancelado",
+            canceladoEn: serverTimestamp(),
+            actualizadoEn: serverTimestamp(),
+            eliminarEn: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+        });
+        console.log("MOTI GO LISTA: solicitud cancelada retirada de la lista activa", pedido.id);
+    }
+} catch (errorLista) {
+    // La cancelación principal ya quedó guardada. No la revertimos por
+    // un fallo secundario de limpieza; dejamos evidencia para diagnóstico.
+    console.error("MOTI GO LISTA: no se pudo retirar la solicitud cancelada", errorLista);
+}
+
 
                 console.log(
                     "✅ MOTI GO: pedido cancelado:",
