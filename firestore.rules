@@ -173,7 +173,11 @@ service cloud.firestore {
         && request.resource.data.costoEntrega == resource.data.costoEntrega
         && request.resource.data.subtotal is number
         && request.resource.data.subtotal >= 0
-        && request.resource.data.total == (request.resource.data.subtotal + request.resource.data.costoEntrega)
+        // Los importes se redondean a centavos en JavaScript.
+        // Admitimos una tolerancia menor a un centavo para evitar
+        // rechazos por precisión binaria (ej. 130.46 vs 130.45999999999998).
+        && request.resource.data.total >= (request.resource.data.subtotal + request.resource.data.costoEntrega - 0.01)
+        && request.resource.data.total <= (request.resource.data.subtotal + request.resource.data.costoEntrega + 0.01)
         && request.resource.data.comisiones.repartidor.monto == resource.data.comisiones.repartidor.monto
         && (
           !request.resource.data.keys().hasAny(["productos"])
@@ -1297,6 +1301,19 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.estado == "asignado"
         && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.repartidorId == request.auth.uid
         && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == resource.data.clienteId;
+
+      // El cliente puede retirar de la lista una solicitud cuyo pedido
+      // ya canceló. Se conserva temporalmente para auditoría y TTL.
+      allow update: if isClient()
+        && resource.data.clienteId == request.auth.uid
+        && resource.data.estado == "disponible"
+        && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == request.auth.uid
+        && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.estado == "cancelado"
+        && request.resource.data.estado == "cancelado"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "estado", "canceladoEn", "actualizadoEn", "eliminarEn"
+        ])
+        && request.resource.data.eliminarEn is timestamp;
 
       allow delete: if isAdmin();
     }
