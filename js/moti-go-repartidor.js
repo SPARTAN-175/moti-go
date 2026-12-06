@@ -12,13 +12,18 @@ import {
     getDoc,
     updateDoc,
     serverTimestamp,
-    runTransaction
+    runTransaction,
+    writeBatch
 } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 import {
     auth,
-    db
+    db,
+    rtdb
 } from "./firebase-config.js";
+
+import { ref as rtdbRef, get as rtdbGet }
+from "https://www.gstatic.com/firebasejs/12.0.0/firebase-database.js";
 
 
 // =====================================================
@@ -43,6 +48,7 @@ let solicitudesAceptando = new Set();
 
 let listenerEstadoRepartidor = null;
 let listenerSolicitudesAsignadas = null;
+let listenerListaEspera = null;
 let moduloRepartidorIniciado = false;
 
 // =====================================================
@@ -125,6 +131,9 @@ function escucharEstadoRepartidor() {
                     pedidoActual =
                         null;
 
+                    if (datos.estadoServicio === "disponible" && !listenerListaEspera) {
+                        escucharListaEsperaMandaditos();
+                    }
 
                     return;
 
@@ -719,6 +728,59 @@ function escucharSolicitudesAsignadas() {
 }
 
 
+function escucharListaEsperaMandaditos() {
+    if (!usuarioRepartidor || listenerListaEspera) return;
+    const listaQuery = query(collection(db, "listaEsperaMandaditos"), where("estado", "==", "disponible"));
+    listenerListaEspera = onSnapshot(listaQuery, snapshot => {
+        snapshot.docChanges().forEach(async cambio => {
+            const solicitud = { id: cambio.doc.id, ...cambio.doc.data(), esListaEspera: true };
+            if (cambio.type === "added") {
+                try {
+                    const gpsSnap = await rtdbGet(rtdbRef(rtdb, `ubicacionesRepartidores/${usuarioRepartidor.uid}`));
+                    if (!gpsSnap.exists()) return;
+                    const gps = gpsSnap.val() || {};
+                    if (gps.activo !== true) return;
+                    const distancia = distanciaMetrosMotiGo(Number(gps.latitud), Number(gps.longitud), Number(solicitud.puntoRecogida?.latitud), Number(solicitud.puntoRecogida?.longitud));
+                    if (Number.isFinite(distancia) && distancia <= 5000) mostrarSolicitudListaEspera(solicitud);
+                } catch (errorGPS) {
+                    console.warn("MOTI GO: no se pudo validar cercanía de solicitud", errorGPS);
+                }
+            }
+            if (cambio.type === "removed" || (cambio.type === "modified" && solicitud.estado !== "disponible")) limpiarSolicitud(solicitud.id);
+        });
+    }, error => {
+        if (auth.currentUser) console.error("MOTI GO: error escuchando lista de espera", error);
+    });
+}
+
+function distanciaMetrosMotiGo(lat1, lon1, lat2, lon2) {
+    if (![lat1, lon1, lat2, lon2].every(Number.isFinite)) return NaN;
+    const rad = valor => valor * Math.PI / 180;
+    const dLat = rad(lat2 - lat1);
+    const dLon = rad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function mostrarSolicitudListaEspera(solicitud) {
+    if (!solicitud?.id || solicitudesActivas.has(solicitud.id) || pedidoActual) return;
+    const overlay = document.createElement("div");
+    overlay.className = "moti-go-solicitud-overlay";
+    overlay.dataset.pedidoId = solicitud.id;
+    overlay.innerHTML = `
+      <div class="moti-go-solicitud-modal">
+        <div class="moti-go-solicitud-cabecera"><div class="moti-go-solicitud-icono">🚚</div><div><span class="moti-go-solicitud-etiqueta">LISTA DE ESPERA</span><div class="moti-go-solicitud-titulo">Mandadito disponible</div></div></div>
+        <div class="moti-go-solicitud-destino"><small>RECOGIDA</small><strong>${escaparHTML(solicitud.localidadRecogida || "Punto de recogida cercano")}</strong></div>
+        <div class="moti-go-solicitud-resumen"><div class="moti-go-solicitud-resumen-item"><small>Tiendas</small><strong>${Number(solicitud.cantidadTiendas || 1)}</strong></div><div class="moti-go-solicitud-resumen-item"><small>Tu ganancia</small><strong>$${Number(solicitud.gananciaRepartidor || 0).toFixed(2)}</strong></div><div class="moti-go-solicitud-resumen-item"><small>Distancia</small><strong>${Number(solicitud.distanciaKm || 0).toFixed(1)} km</strong></div></div>
+        <p>El destino y los detalles del pedido se mostrarán después de aceptar.</p>
+        <div class="moti-go-solicitud-botones"><button type="button" class="moti-go-btn-aceptar" data-accion="aceptar">Aceptar mandadito</button></div>
+      </div>`;
+    document.body.appendChild(overlay);
+    agregarEstilosSolicitud();
+    overlay.querySelector('[data-accion="aceptar"]').addEventListener("click", () => aceptarPedido(solicitud));
+    solicitudesActivas.set(solicitud.id, { overlay, intervalo: null });
+}
+
 function detenerMotiGoRepartidor() {
     usuarioRepartidor = null;
     pedidoActual = null;
@@ -732,6 +794,10 @@ function detenerMotiGoRepartidor() {
     if (listenerSolicitudesAsignadas) {
         listenerSolicitudesAsignadas();
         listenerSolicitudesAsignadas = null;
+    }
+    if (listenerListaEspera) {
+        listenerListaEspera();
+        listenerListaEspera = null;
     }
 
     solicitudesActivas.forEach((_, id) => limpiarSolicitud(id));
@@ -1428,6 +1494,44 @@ async function aceptarPedido(
             usuarioRepartidor.displayName ||
             pedido.repartidorNombre ||
             "";
+
+        if (pedido.esListaEspera === true) {
+            const waitRef = doc(db, "listaEsperaMandaditos", pedido.id);
+            const batch = writeBatch(db);
+            batch.update(waitRef, {
+                estado: "asignado", repartidorId: usuarioRepartidor.uid,
+                repartidorNombre: nombreRepartidor, esFundador,
+                fundadorId: esFundador ? usuarioRepartidor.uid : null,
+                asignadoEn: serverTimestamp(), actualizadoEn: serverTimestamp()
+            });
+            batch.update(pedidoRef, {
+                estado: "asignado", repartidorId: usuarioRepartidor.uid,
+                repartidorNombre: nombreRepartidor, esFundador,
+                repartidorEsFundador: esFundador,
+                fundadorId: esFundador ? usuarioRepartidor.uid : null,
+                fundadorNombre: esFundador ? nombreRepartidor : null,
+                fechaAsignacion: serverTimestamp(), actualizadoEn: serverTimestamp()
+            });
+            await batch.commit();
+            if (listenerListaEspera) {
+                listenerListaEspera();
+                listenerListaEspera = null;
+            }
+            const pedidoCompleto = await getDoc(pedidoRef);
+            if (!pedidoCompleto.exists()) throw new Error("El pedido no está disponible después de aceptarlo.");
+            pedidoActual = { id: pedido.id, ...pedidoCompleto.data() };
+            limpiarSolicitud(pedido.id);
+            try {
+                await updateDoc(repartidorRef, {
+                    viajeActivo: { pedidoId: pedido.id, estado: "asignado", iniciadoEn: serverTimestamp() },
+                    estadoServicio: "ocupado", actualizadoEn: serverTimestamp()
+                });
+            } catch (errorViaje) {
+                console.error("MOTI GO: el pedido se asignó, pero no se pudo actualizar el estado del repartidor", errorViaje);
+            }
+            mostrarAviso("Mandadito aceptado", "El pedido quedó asignado a ti.");
+            return;
+        }
 
         const resultadoAceptacion = await runTransaction(db, async (transaction) => {
             const pedidoSnapshot = await transaction.get(pedidoRef);

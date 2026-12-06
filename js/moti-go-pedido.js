@@ -12,7 +12,9 @@ import {
     doc,
     query,
     where,
-    runTransaction
+    runTransaction,
+    getDoc,
+    setDoc
 } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 import { ref as rtdbRef, get as rtdbGet }
@@ -2279,6 +2281,76 @@ async function obtenerRepartidoresParaMotorMotiGo() {
 
 
 // =====================================================
+// INVITACIÓN A LISTA DE ESPERA (MANDADITOS)
+// Se reutiliza el pedido existente; nunca se crea otro.
+// =====================================================
+
+async function ofrecerListaEsperaMandaditos(pedido) {
+    if (!pedido?.id || !auth.currentUser) return;
+
+    try {
+        const configSnap = await getDoc(doc(db, "configuracion", "motigo"));
+        if (!configSnap.exists() || configSnap.data().listaEsperaMandaditosActiva !== true) return;
+
+        const pedidoSnap = await getDoc(doc(db, "pedidos", pedido.id));
+        if (!pedidoSnap.exists() || pedidoSnap.data().estado !== "sin_repartidor") return;
+
+        const anterior = document.getElementById("motiGoListaEsperaInvitacion");
+        if (anterior) anterior.remove();
+
+        const panel = document.createElement("div");
+        panel.id = "motiGoListaEsperaInvitacion";
+        panel.style.cssText = "position:fixed;inset:0;z-index:10050;background:#0009;display:grid;place-items:center;padding:18px;";
+        panel.innerHTML = `
+          <div style="background:#fff;color:#172033;border-radius:18px;padding:22px;max-width:420px;width:100%;box-shadow:0 16px 50px #0004">
+            <h3 style="margin:0 0 10px">¿Quieres entrar a la lista de espera?</h3>
+            <p style="margin:0 0 18px;line-height:1.5">Aún no encontramos un repartidor. Si aceptas, tu solicitud quedará disponible para repartidores cercanos y te avisaremos cuando uno la acepte.</p>
+            <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap">
+              <button type="button" id="motiGoListaNo" style="padding:11px 16px;border:1px solid #ccd2dc;border-radius:10px;background:#fff">Ahora no</button>
+              <button type="button" id="motiGoListaSi" style="padding:11px 16px;border:0;border-radius:10px;background:#1769e0;color:#fff;font-weight:600">Entrar a la lista</button>
+            </div>
+          </div>`;
+        document.body.appendChild(panel);
+
+        panel.querySelector("#motiGoListaNo").addEventListener("click", () => panel.remove());
+        panel.querySelector("#motiGoListaSi").addEventListener("click", async event => {
+            const boton = event.currentTarget;
+            boton.disabled = true;
+            boton.textContent = "Registrando...";
+            try {
+                const tienda = Array.isArray(pedido.tiendas) ? pedido.tiendas.find(t => t.latitud !== null && t.latitud !== undefined && t.longitud !== null && t.longitud !== undefined && Number.isFinite(Number(t.latitud)) && Number.isFinite(Number(t.longitud))) : null;
+                if (!tienda) throw new Error("No hay coordenadas de recogida disponibles para este pedido.");
+                const punto = {
+                    latitud: Number(tienda.latitud),
+                    longitud: Number(tienda.longitud)
+                };
+                await setDoc(doc(db, "listaEsperaMandaditos", pedido.id), {
+                    pedidoId: pedido.id,
+                    clienteId: auth.currentUser.uid,
+                    estado: "disponible",
+                    localidadRecogida: String(tienda.nombre || "Punto de recogida").slice(0, 100),
+                    puntoRecogida: punto,
+                    cantidadTiendas: Array.isArray(pedido.tiendas) ? pedido.tiendas.length : 1,
+                    gananciaRepartidor: Number(pedido.comisiones?.repartidor?.monto || 0),
+                    distanciaKm: Number(pedido.comisiones?.repartidor?.distanciaKm || pedido.comisiones?.repartidor?.distanciaKmTarificada || 0),
+                    creadoEn: serverTimestamp(),
+                    actualizadoEn: serverTimestamp()
+                });
+                panel.innerHTML = `<div style="background:#fff;color:#172033;border-radius:18px;padding:24px;max-width:420px;width:100%;text-align:center"><h3>Solicitud en lista de espera</h3><p>Te avisaremos en esta pantalla cuando un repartidor acepte tu pedido.</p><button id="motiGoListaCerrar" style="padding:11px 18px;border:0;border-radius:10px;background:#1769e0;color:#fff">Entendido</button></div>`;
+                panel.querySelector("#motiGoListaCerrar").addEventListener("click", () => panel.remove());
+            } catch (error) {
+                console.error("MOTI GO: no se pudo registrar en lista de espera", error);
+                boton.disabled = false;
+                boton.textContent = "Reintentar";
+                alert(error.message || "No se pudo registrar la solicitud.");
+            }
+        });
+    } catch (error) {
+        console.error("MOTI GO: error preparando lista de espera", error);
+    }
+}
+
+// =====================================================
 // EJECUTAR MOTOR DE ASIGNACIÓN
 // =====================================================
 //
@@ -4107,6 +4179,13 @@ if (
         pedidoCreado
     );
 
+    // El motor no generó grupos: usamos el dispatcher vacío para
+    // registrar sin_repartidor y mantener el mismo flujo de espera.
+    iniciarDispatcher(pedidoCreado, []).then(resultadoDispatcher => {
+        if (resultadoDispatcher?.motivo === "sin_candidatos") {
+            setTimeout(() => ofrecerListaEsperaMandaditos(pedidoCreado), 2500);
+        }
+    }).catch(error => console.error("MOTI GO: error cerrando búsqueda sin candidatos", error));
 
     return;
 
@@ -4189,6 +4268,14 @@ iniciarDispatcher(
             "🏁 MOTI GO: dispatcher finalizado:",
             resultadoDispatcher
         );
+
+        if (
+            resultadoDispatcher &&
+            resultadoDispatcher.asignado !== true &&
+            ["sin_candidatos", "sin_respuesta"].includes(resultadoDispatcher.motivo)
+        ) {
+            setTimeout(() => ofrecerListaEsperaMandaditos(pedidoCreado), 2500);
+        }
 
     }
 )
