@@ -790,6 +790,8 @@ service cloud.firestore {
         )
         || (
           isDriver()
+          && currentUser().data.verificado == true
+          && currentUser().data.estadoServicio == "disponible"
           && resource.data.estado == "sin_repartidor"
           && resource.data.repartidorId == null
           && request.resource.data.estado == "asignado"
@@ -1258,7 +1260,7 @@ service cloud.firestore {
 
     match /listaEsperaMandaditos/{pedidoId} {
       allow get, list: if isAdmin()
-        || (isDriver() && currentUser().data.estadoServicio == "disponible" && (resource.data.estado == "disponible" || resource.data.repartidorId == request.auth.uid))
+        || (isDriver() && currentUser().data.verificado == true && (resource.data.estado == "disponible" || resource.data.repartidorId == request.auth.uid))
         || (isClient() && resource.data.clienteId == request.auth.uid);
 
       allow create: if isClient()
@@ -1283,6 +1285,7 @@ service cloud.firestore {
       // La primera aceptación gana: el cambio de esta ficha y del pedido
       // debe ocurrir en el mismo batch atómico.
       allow update: if isDriver()
+        && currentUser().data.verificado == true
         && currentUser().data.estadoServicio == "disponible"
         && resource.data.estado == "disponible"
         && request.resource.data.estado == "asignado"
