@@ -2321,7 +2321,7 @@ async function ofrecerListaEsperaMandaditos(pedido) {
 
         const panel = document.createElement("div");
         panel.id = "motiGoListaEsperaInvitacion";
-        panel.style.cssText = "position:fixed;inset:0;z-index:10050;background:#0009;display:grid;place-items:center;padding:18px;";
+        panel.style.cssText = "position:fixed;inset:0;z-index:100100;background:#0009;display:grid;place-items:center;padding:18px;";
         panel.innerHTML = `
           <div style="background:#fff;color:#172033;border-radius:18px;padding:22px;max-width:420px;width:100%;box-shadow:0 16px 50px #0004">
             <h3 style="margin:0 0 10px">¿Quieres entrar a la lista de espera?</h3>

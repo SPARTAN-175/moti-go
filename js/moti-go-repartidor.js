@@ -45,6 +45,10 @@ let escuchandoPedidos = false;
 
 let solicitudesActivas = new Map();
 let solicitudesAceptando = new Set();
+// Rechazos locales: ocultan la oportunidad solo para este repartidor,
+// sin cancelar ni retirar el pedido de la lista global.
+let solicitudesListaRechazadas = new Set();
+let aceptandoListaEspera = false;
 
 let listenerEstadoRepartidor = null;
 let listenerSolicitudesAsignadas = null;
@@ -747,6 +751,7 @@ function escucharListaEsperaMandaditos() {
         snapshot.docChanges().forEach(async cambio => {
             const solicitud = { id: cambio.doc.id, ...cambio.doc.data(), esListaEspera: true };
             if (cambio.type === "added" || cambio.type === "modified") {
+                if (solicitudesListaRechazadas.has(solicitud.id)) continue;
                 try {
                     const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
                     if (!perfilSnap.exists()) return;
@@ -785,14 +790,16 @@ function distanciaMetrosMotiGo(lat1, lon1, lat2, lon2) {
 }
 
 function mostrarSolicitudListaEspera(solicitud, ocupadoPorPerfil = false) {
-    if (!solicitud?.id) return;
+    if (!solicitud?.id || solicitudesListaRechazadas.has(solicitud.id)) return;
 
-    const contenedor = document.getElementById("listaEsperaMandaditosContainer");
-    const seccion = document.getElementById("listaEsperaMandaditosSection");
-    if (!contenedor || !seccion) {
-        console.warn("MOTI GO: no se encontró el contenedor de lista de espera en Pedidos disponibles.");
+    const contenedor = document.getElementById("pedidosContainer");
+    if (!contenedor) {
+        console.warn("MOTI GO: no se encontró pedidosContainer para mostrar la oportunidad de lista de espera.");
         return;
     }
+
+    const existente = contenedor.querySelector(`[data-pedido-id="${CSS.escape(solicitud.id)}"][data-lista-espera="true"]`);
+    if (existente) existente.remove();
 
     const ocupado = ocupadoPorPerfil || Boolean(pedidoActual);
     const tarjeta = document.createElement("article");
@@ -802,8 +809,8 @@ function mostrarSolicitudListaEspera(solicitud, ocupadoPorPerfil = false) {
     tarjeta.style.cssText = "margin-bottom:12px;border:1px solid #dbe5ef;border-left:4px solid #16a34a;border-radius:14px;padding:14px;background:#fff;";
     tarjeta.innerHTML = `
       <div class="dashboard-card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-        <strong>Mandadito en espera</strong>
-        <span class="badge ${ocupado ? "badge-warning" : "badge-success"}">${ocupado ? "Disponible al terminar tu viaje" : "Nueva oportunidad"}</span>
+        <strong>Mandadito disponible</strong>
+        <span class="badge ${ocupado ? "badge-warning" : "badge-success"}">${ocupado ? "Disponible al terminar tu viaje" : "Nueva solicitud"}</span>
       </div>
       <div class="pedido-info" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px;">
         <div class="pedido-info-item"><span>Recogida</span><strong>${escaparHTML(solicitud.localidadRecogida || "Punto cercano")}</strong></div>
@@ -811,19 +818,27 @@ function mostrarSolicitudListaEspera(solicitud, ocupadoPorPerfil = false) {
         <div class="pedido-info-item"><span>Tu ganancia</span><strong>$${Number(solicitud.gananciaRepartidor || 0).toFixed(2)}</strong></div>
       </div>
       <p style="margin:10px 0 0;color:#64748b;font-size:13px;">Distancia aproximada: ${Number(solicitud.distanciaKm || 0).toFixed(1)} km.</p>
-      <p data-lista-aviso style="margin:8px 0 0;color:${ocupado ? "#92400e" : "#166534"};font-size:13px;">${ocupado ? "Tienes un viaje activo. Esta solicitud quedará visible, pero podrás aceptarla cuando termines." : "Ya estás disponible. Puedes aceptar esta solicitud."}</p>
-      <div data-lista-accion>${ocupado ? '<button type="button" disabled style="margin-top:12px;width:100%;opacity:.6;cursor:not-allowed;">Disponible al terminar tu viaje</button>' : '<button type="button" data-accion="aceptar-lista" style="margin-top:12px;width:100%;">Aceptar mandadito</button>'}</div>
+      <p data-lista-aviso style="margin:8px 0 0;color:${ocupado ? "#92400e" : "#166534"};font-size:13px;">${ocupado ? "Tienes un viaje activo. La solicitud seguirá en esta lista; podrás aceptarla al terminar." : "Puedes aceptar esta solicitud o rechazarla para ocultarla de tu lista."}</p>
+      <div data-lista-accion style="display:flex;gap:8px;margin-top:12px;">
+        ${ocupado
+          ? '<button type="button" data-accion="ocultar-lista" style="flex:1;">Ocultar</button><button type="button" disabled style="flex:1;opacity:.55;cursor:not-allowed;">Aceptar al terminar</button>'
+          : '<button type="button" data-accion="rechazar-lista" style="flex:1;">Rechazar</button><button type="button" data-accion="aceptar-lista" style="flex:1;">Aceptar mandadito</button>'}
+      </div>
     `;
 
-    const botonAceptar = tarjeta.querySelector('[data-accion="aceptar-lista"]');
-    if (botonAceptar) botonAceptar.addEventListener("click", () => aceptarPedido(solicitud));
+    const btnAceptar = tarjeta.querySelector('[data-accion="aceptar-lista"]');
+    if (btnAceptar) btnAceptar.addEventListener("click", () => aceptarPedido(solicitud));
+
+    const btnRechazar = tarjeta.querySelector('[data-accion="rechazar-lista"], [data-accion="ocultar-lista"]');
+    if (btnRechazar) btnRechazar.addEventListener("click", () => {
+        solicitudesListaRechazadas.add(solicitud.id);
+        limpiarSolicitud(solicitud.id);
+        mostrarAviso("Solicitud ocultada", "El pedido del cliente sigue disponible para otros repartidores.");
+    });
 
     contenedor.appendChild(tarjeta);
-    seccion.hidden = false;
-    const contador = document.getElementById("listaEsperaMandaditosCount");
-    if (contador) contador.textContent = String(contenedor.children.length);
     solicitudesActivas.set(solicitud.id, { overlay: tarjeta, intervalo: null, solicitud });
-    console.log("MOTI GO LISTA: solicitud agregada a Pedidos disponibles", solicitud.id, { ocupado });
+    console.log("MOTI GO LISTA: solicitud integrada en Pedidos disponibles", solicitud.id, { ocupado });
 }
 
 function actualizarEstadoTarjetasListaEspera(ocupado) {
@@ -842,12 +857,28 @@ function actualizarEstadoTarjetasListaEspera(ocupado) {
             : "Ya estás disponible. Puedes aceptar esta solicitud.";
         if (acciones) {
             acciones.replaceChildren();
+            acciones.style.display = "flex";
+            acciones.style.gap = "8px";
+            acciones.style.marginTop = "12px";
+
+            const btnOcultar = document.createElement("button");
+            btnOcultar.type = "button";
+            btnOcultar.style.flex = "1";
+            btnOcultar.textContent = ocupado ? "Ocultar" : "Rechazar";
+            btnOcultar.addEventListener("click", () => {
+                solicitudesListaRechazadas.add(id);
+                limpiarSolicitud(id);
+                mostrarAviso("Solicitud ocultada", "El pedido sigue disponible para otros repartidores.");
+            });
+            acciones.appendChild(btnOcultar);
+
             const boton = document.createElement("button");
             boton.type = "button";
-            boton.style.cssText = "width:100%;margin-top:12px;";
+            boton.style.flex = "1";
             if (ocupado) {
                 boton.disabled = true;
-                boton.textContent = "Disponible al terminar tu viaje";
+                boton.textContent = "Aceptar al terminar";
+                boton.style.opacity = ".55";
             } else {
                 boton.textContent = "Aceptar mandadito";
                 boton.addEventListener("click", () => aceptarPedido(registro.solicitud));
@@ -878,6 +909,7 @@ function detenerMotiGoRepartidor() {
 
     solicitudesActivas.forEach((_, id) => limpiarSolicitud(id));
     solicitudesActivas.clear();
+    solicitudesListaRechazadas.clear();
 
     console.log("🛵 MOTI GO: módulo repartidor detenido por cierre de sesión.");
 }
@@ -1527,6 +1559,12 @@ async function aceptarPedido(
         return;
     }
 
+    if (pedido.esListaEspera === true && aceptandoListaEspera) {
+        mostrarAviso("Espera un momento", "Ya estás confirmando otro mandadito.");
+        return;
+    }
+
+    if (pedido.esListaEspera === true) aceptandoListaEspera = true;
     solicitudesAceptando.add(pedido.id);
 
     try {
@@ -1777,6 +1815,7 @@ async function aceptarPedido(
     }
     finally {
         solicitudesAceptando.delete(pedido?.id);
+        if (pedido?.esListaEspera === true) aceptandoListaEspera = false;
     }
 
 }
@@ -1800,6 +1839,13 @@ async function rechazarPedido(
 
     }
 
+
+    if (pedido.esListaEspera === true) {
+        solicitudesListaRechazadas.add(pedido.id);
+        limpiarSolicitud(pedido.id);
+        mostrarAviso("Solicitud rechazada", "El pedido del cliente permanece disponible para otros repartidores.");
+        return;
+    }
 
     try {
 
