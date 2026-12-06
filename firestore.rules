@@ -414,16 +414,18 @@ service cloud.firestore {
     }
 
     function pedidoClientDispatchFieldsOnly() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-        "estado",
-        "repartidorId",
-        "repartidorNombre",
-        "repartidorPlaca",
-        "indiceRepartidor",
-        "solicitudEnviadaEn",
-        "actualizadoEn"
-      ]);
-    }
+  return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+    "estado",
+    "repartidorId",
+    "repartidorNombre",
+    "repartidorPlaca",
+    "indiceRepartidor",
+    "solicitudEnviadaEn",
+    "solicitudRechazadaPor",
+    "solicitudRechazadaEn",
+    "actualizadoEn"
+  ]);
+}
 
     function pedidoClientCancelFieldsOnly() {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -788,6 +790,24 @@ service cloud.firestore {
         )
         || (
           isDriver()
+          && resource.data.estado == "sin_repartidor"
+          && resource.data.repartidorId == null
+          && request.resource.data.estado == "asignado"
+          && request.resource.data.repartidorId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "estado", "repartidorId", "repartidorNombre", "esFundador",
+            "repartidorEsFundador", "fundadorId", "fundadorNombre",
+            "fechaAsignacion", "actualizadoEn"
+          ])
+          && request.resource.data.esFundador == (currentUser().data.esFundador == true)
+          && request.resource.data.repartidorEsFundador == request.resource.data.esFundador
+          && request.resource.data.fundadorId == (request.resource.data.esFundador ? request.auth.uid : null)
+          && getAfter(/databases/$(database)/documents/listaEsperaMandaditos/$(pedidoId)).data.estado == "asignado"
+          && getAfter(/databases/$(database)/documents/listaEsperaMandaditos/$(pedidoId)).data.repartidorId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/listaEsperaMandaditos/$(pedidoId)).data.clienteId == resource.data.clienteId
+        )
+        || (
+          isDriver()
           && resource.data.estado == "solicitud_repartidor"
           && resource.data.repartidorId == request.auth.uid
           && request.resource.data.estado == "pendiente_asignacion"
@@ -1083,6 +1103,199 @@ service cloud.firestore {
 
       allow delete: if isAdmin()
         || (isBusiness() && currentStoreId() == tiendaId);
+    }
+
+
+
+    // =========================================================
+    // MOTI GO MARKETPLACE
+    // Permisos separados de Mandaditos.
+    // =========================================================
+
+    function marketplaceRole(roles) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/marketplaceRoles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/marketplaceRoles/$(request.auth.uid)).data.activo == true
+        && get(/databases/$(database)/documents/marketplaceRoles/$(request.auth.uid)).data.rol in roles;
+    }
+
+    function marketplaceStaff() {
+      return isAdmin() || marketplaceRole(['admin', 'almacen']);
+    }
+
+    match /marketplaceRoles/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /marketplaceConfig/{configId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /marketplaceSolicitudesTienda/{solicitudId} {
+      allow read: if marketplaceStaff()
+        || (signedIn() && resource.data.vendedorId == request.auth.uid);
+
+      allow update: if isAdmin()
+        || (marketplaceRole(['almacen'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['estado', 'recibidoPor', 'recibidoEn', 'actualizadoEn']))
+        || (signedIn()
+          && resource.data.vendedorId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['estado', 'preparadoEn', 'actualizadoEn'])
+          && request.resource.data.estado == 'preparado');
+
+      allow create, delete: if isAdmin();
+    }
+
+    match /marketplaceRutas/{rutaId} {
+      allow read: if marketplaceStaff()
+        || (marketplaceRole(['repartidor'])
+          && resource.data.repartidorId == request.auth.uid);
+
+      allow create, delete: if isAdmin();
+
+      allow update: if isAdmin()
+        || (marketplaceRole(['almacen'])
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly([
+              'repartidorId', 'estado', 'asignadoPor', 'asignadoEn',
+              'inicioEn', 'finalizadaEn', 'actualizadoEn'
+            ]));
+    }
+
+    match /marketplacePedidos/{pedidoId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.clienteId == request.auth.uid)
+        || (marketplaceRole(['almacen'])
+          && resource.data.estado in [
+            'listo_para_recoger', 'listo_para_ruta', 'programado',
+            'recibido_almacen', 'en_reparto'
+          ]);
+
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /marketplacePerfiles/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid;
+      allow delete: if isAdmin();
+    }
+
+    match /marketplaceProductos/{productoId} {
+      allow read: if resource.data.activo == true
+        || isAdmin()
+        || (signedIn() && resource.data.vendedorId == request.auth.uid);
+
+      allow create: if signedIn()
+        && request.resource.data.vendedorId == request.auth.uid
+        && request.resource.data.propietarioId == request.auth.uid;
+
+      allow update: if isAdmin()
+        || (signedIn()
+          && resource.data.vendedorId == request.auth.uid
+          && request.resource.data.vendedorId == resource.data.vendedorId
+          && request.resource.data.reservado == resource.data.reservado);
+
+      allow delete: if isAdmin()
+        || (signedIn() && resource.data.vendedorId == request.auth.uid);
+    }
+
+    match /marketplaceNotificaciones/{notificacionId} {
+      allow read: if signedIn()
+        && resource.data.usuarioId == request.auth.uid;
+
+      allow update: if signedIn()
+        && resource.data.usuarioId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['leida', 'leidaEn']);
+
+      allow create, delete: if isAdmin();
+    }
+
+    match /marketplaceDispositivos/{dispositivoId} {
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.usuarioId == request.auth.uid);
+
+      allow create, update: if signedIn()
+        && request.resource.data.usuarioId == request.auth.uid;
+
+      allow delete: if isAdmin()
+        || (signedIn() && resource.data.usuarioId == request.auth.uid);
+    }
+
+    match /marketplaceRecepciones/{recepcionId} {
+      allow read: if marketplaceStaff();
+      allow create: if marketplaceRole(['admin', 'almacen']);
+      allow update, delete: if isAdmin();
+    }
+
+    match /marketplaceResenas/{resenaId} {
+      allow read: if true;
+      allow create: if signedIn()
+        && request.resource.data.clienteId == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /marketplacePagos/{pagoId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+
+
+
+
+    // =========================================================
+    // LISTA DE ESPERA DE MANDADITOS
+    // Solo expone datos generales del punto de recogida.
+    // El pedido completo sigue siendo privado hasta la asignación.
+    // =========================================================
+
+    match /listaEsperaMandaditos/{pedidoId} {
+      allow get, list: if isAdmin()
+        || (isDriver() && currentUser().data.estadoServicio == "disponible" && (resource.data.estado == "disponible" || resource.data.repartidorId == request.auth.uid))
+        || (isClient() && resource.data.clienteId == request.auth.uid);
+
+      allow create: if isClient()
+        && get(/databases/$(database)/documents/configuracion/motigo).data.listaEsperaMandaditosActiva == true
+        && request.resource.data.keys().hasOnly([
+          "pedidoId", "clienteId", "estado", "localidadRecogida",
+          "puntoRecogida", "cantidadTiendas", "gananciaRepartidor",
+          "distanciaKm", "creadoEn", "actualizadoEn"
+        ])
+        && request.resource.data.pedidoId == pedidoId
+        && request.resource.data.clienteId == request.auth.uid
+        && request.resource.data.estado == "disponible"
+        && request.resource.data.puntoRecogida.keys().hasOnly(["latitud", "longitud"])
+        && request.resource.data.puntoRecogida.latitud is number
+        && request.resource.data.puntoRecogida.longitud is number
+        && request.resource.data.cantidadTiendas is number
+        && request.resource.data.gananciaRepartidor is number
+        && request.resource.data.distanciaKm is number
+        && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == request.auth.uid
+        && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.estado == "sin_repartidor";
+
+      // La primera aceptación gana: el cambio de esta ficha y del pedido
+      // debe ocurrir en el mismo batch atómico.
+      allow update: if isDriver()
+        && currentUser().data.estadoServicio == "disponible"
+        && resource.data.estado == "disponible"
+        && request.resource.data.estado == "asignado"
+        && request.resource.data.repartidorId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "estado", "repartidorId", "repartidorNombre", "esFundador",
+          "fundadorId", "asignadoEn", "actualizadoEn"
+        ])
+        && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.estado == "asignado"
+        && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.repartidorId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == resource.data.clienteId;
+
+      allow delete: if isAdmin();
     }
 
     // =========================================================
