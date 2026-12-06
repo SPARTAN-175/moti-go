@@ -13261,6 +13261,17 @@ function escucharEstadoPedidoMotiGo(
 
                     };
 
+                    // Mantener la invitación a calificar aunque el seguimiento
+                    // principal haya cerrado o cambiado de listener.
+                    if (
+                        pedidoActual.estado === "entregado" &&
+                        pedidoActual.entregaConfirmada === true &&
+                        !pedidoActual.calificacionRepartidor?.estrellas &&
+                        !pedidoActual.valoracionRepartidor?.estrellas
+                    ) {
+                        mostrarCalificacionRepartidor(pedidoActual);
+                    }
+
 
                     console.log(
                         "🔄 MOTI GO: pedido actualizado:",

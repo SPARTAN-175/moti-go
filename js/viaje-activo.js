@@ -2128,10 +2128,10 @@ function renderizarProducto(
         estado === "no_disponible";
 
 
-    // Una vez que el producto deja de estar pendiente, queda verificado.
-    // No permitimos alternar su estado después de marcarlo.
+    // La selección de disponible/no disponible todavía puede cambiarse.
+    // El bloqueo visual ocurre únicamente después de procesar la verificación.
     const productoVerificado =
-        estado !== "pendiente" || producto.inventarioProcesado === true;
+        producto.inventarioProcesado === true;
 
     const claseEstado =
         disponible
@@ -2353,9 +2353,8 @@ async function cambiarDisponibilidadProducto(
 
     }
 
-    const estadoGuardado = producto.estadoCompra || producto.estado || "pendiente";
-    if (estadoGuardado !== "pendiente" || producto.inventarioProcesado === true) {
-        console.warn("MOTI GO: producto ya verificado; se bloquea cualquier cambio.", producto.nombre);
+    if (producto.inventarioProcesado === true) {
+        console.warn("MOTI GO: producto ya verificado y procesado; se bloquea cualquier cambio.", producto.nombre);
         return;
     }
 
