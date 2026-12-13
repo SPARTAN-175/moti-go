@@ -2354,6 +2354,9 @@ async function ofrecerListaEsperaMandaditos(pedido) {
                     localidadRecogida: String(tienda.nombre || "Punto de recogida").slice(0, 100),
                     puntoRecogida: punto,
                     cantidadTiendas: Array.isArray(pedido.tiendas) ? pedido.tiendas.length : 1,
+                    cantidadProductosTotal: Array.isArray(pedido.productos)
+                        ? pedido.productos.reduce((total, producto) => total + Number(producto.cantidad || 0), 0)
+                        : 0,
                     gananciaRepartidor: Number(pedido.comisiones?.repartidor?.monto || 0),
                     distanciaKm: Number(pedido.comisiones?.repartidor?.distanciaKm || pedido.comisiones?.repartidor?.distanciaKmTarificada || 0),
                     creadoEn: serverTimestamp(),

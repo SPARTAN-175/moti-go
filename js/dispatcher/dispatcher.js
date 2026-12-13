@@ -388,15 +388,25 @@ async function enviarSolicitudRepartidor(
             db,
             async transaction => {
 
-                const snapshot =
-                    await transaction.get(
-                        pedidoRef
-                    );
+                const repartidorRef = doc(db, "usuarios", repartidor.id);
+                const [snapshot, perfilRepartidorSnapshot] = await Promise.all([
+                    transaction.get(pedidoRef),
+                    transaction.get(repartidorRef)
+                ]);
 
-                if (
-                    !snapshot.exists()
-                ) {
-                    return false;
+                if (!snapshot.exists()) {
+                    return { ok: false, motivo: "pedido_no_disponible" };
+                }
+
+                if (!perfilRepartidorSnapshot.exists()) {
+                    return { ok: false, motivo: "repartidor_ocupado" };
+                }
+
+                const perfilRepartidor = perfilRepartidorSnapshot.data() || {};
+                if (perfilRepartidor.estadoServicio !== "disponible"
+                    || perfilRepartidor.viajeActivo
+                    || perfilRepartidor.listaEsperaOfertaActiva) {
+                    return { ok: false, motivo: "repartidor_ocupado" };
                 }
 
                 const actual =
@@ -412,7 +422,7 @@ async function enviarSolicitudRepartidor(
                         actual.estado
                     );
 
-                    return false;
+                    return { ok: false, motivo: "pedido_no_disponible" };
                 }
 
                 // Nunca tomar un pedido que ya tenga otro repartidor.
@@ -425,7 +435,7 @@ async function enviarSolicitudRepartidor(
                         actual.repartidorId
                     );
 
-                    return false;
+                    return { ok: false, motivo: "pedido_no_disponible" };
                 }
 
                 transaction.update(
@@ -463,18 +473,18 @@ async function enviarSolicitudRepartidor(
                     }
                 );
 
-                return true;
+                return { ok: true };
 
             }
         );
 
-    if (
-        !solicitudCreada
-    ) {
-        console.log(
-            "🛑 MOTI GO: el pedido ya no está disponible para este dispatcher."
-        );
+    if (!solicitudCreada?.ok) {
+        if (solicitudCreada?.motivo === "repartidor_ocupado") {
+            console.log("⏭️ MOTI GO: repartidor reservado u ocupado; se continúa con el siguiente.");
+            return "repartidor_ocupado";
+        }
 
+        console.log("🛑 MOTI GO: el pedido ya no está disponible para este dispatcher.");
         return "ya_asignado";
     }
 
@@ -665,6 +675,15 @@ export async function iniciarDispatcher(
                 respuesta
             );
 
+
+            // =============================================
+            // REPARTIDOR OCUPADO / RESERVADO POR LISTA
+            // =============================================
+
+            if (respuesta === "repartidor_ocupado") {
+                console.log("➡️ MOTI GO: se omite este repartidor y continúa el radar.");
+                continue;
+            }
 
             // =============================================
             // PEDIDO YA ASIGNADO

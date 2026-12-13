@@ -1274,8 +1274,8 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/configuracion/motigo).data.listaEsperaMandaditosActiva == true
         && request.resource.data.keys().hasOnly([
           "pedidoId", "clienteId", "estado", "localidadRecogida",
-          "puntoRecogida", "cantidadTiendas", "gananciaRepartidor",
-          "distanciaKm", "creadoEn", "actualizadoEn"
+          "puntoRecogida", "cantidadTiendas", "cantidadProductosTotal",
+          "gananciaRepartidor", "distanciaKm", "creadoEn", "actualizadoEn"
         ])
         && request.resource.data.pedidoId == pedidoId
         && request.resource.data.clienteId == request.auth.uid
@@ -1284,6 +1284,8 @@ service cloud.firestore {
         && request.resource.data.puntoRecogida.latitud is number
         && request.resource.data.puntoRecogida.longitud is number
         && request.resource.data.cantidadTiendas is number
+        && request.resource.data.cantidadProductosTotal is number
+        && request.resource.data.cantidadProductosTotal >= 0
         && request.resource.data.gananciaRepartidor is number
         && request.resource.data.distanciaKm is number
         && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == request.auth.uid
@@ -1294,7 +1296,10 @@ service cloud.firestore {
       allow update: if isDriver()
         && currentUser().data.verificado == true
         && currentUser().data.estadoServicio == "disponible"
-        && resource.data.estado == "disponible"
+        && resource.data.estado == "ofertado"
+        && resource.data.repartidorId == request.auth.uid
+        && resource.data.ofertaExpiraEn is timestamp
+        && request.time < resource.data.ofertaExpiraEn
         && request.resource.data.estado == "asignado"
         && request.resource.data.repartidorId == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -1309,7 +1314,7 @@ service cloud.firestore {
       // ya canceló. Se conserva temporalmente para auditoría y TTL.
       allow update: if isClient()
         && resource.data.clienteId == request.auth.uid
-        && resource.data.estado == "disponible"
+        && resource.data.estado in ["disponible", "ofertado"]
         && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.clienteId == request.auth.uid
         && get(/databases/$(database)/documents/pedidos/$(pedidoId)).data.estado == "cancelado"
         && request.resource.data.estado == "cancelado"

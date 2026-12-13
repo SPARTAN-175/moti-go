@@ -10901,7 +10901,9 @@ await updateDoc(
 try {
     const esperaRef = doc(db, "listaEsperaMandaditos", pedido.id);
     const esperaSnap = await getDoc(esperaRef);
-    if (esperaSnap.exists() && esperaSnap.data().clienteId === auth.currentUser?.uid && esperaSnap.data().estado === "disponible") {
+    if (esperaSnap.exists()
+        && esperaSnap.data().clienteId === auth.currentUser?.uid
+        && ["disponible", "ofertado"].includes(esperaSnap.data().estado)) {
         await updateDoc(esperaRef, {
             estado: "cancelado",
             canceladoEn: serverTimestamp(),

@@ -14,6 +14,7 @@ import { getFirestore } from "https://www.gstatic.com/firebasejs/12.0.0/firebase
 import { getStorage } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-storage.js";
 
 import { getDatabase } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-database.js";
+import { getFunctions } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-functions.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyBQyULHw9P6V_nukIe_Np3_6LA2hdWuu5A",
@@ -40,3 +41,4 @@ export const db = getFirestore(app);
 export const storage = getStorage(app);
 
 export const rtdb = getDatabase(app);
+export const functions = getFunctions(app, "us-central1");

@@ -19,8 +19,11 @@ import {
 import {
     auth,
     db,
-    rtdb
+    rtdb,
+    functions
 } from "./firebase-config.js";
+
+import { httpsCallable } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-functions.js";
 
 import { ref as rtdbRef, get as rtdbGet }
 from "https://www.gstatic.com/firebasejs/12.0.0/firebase-database.js";
@@ -45,11 +48,6 @@ let escuchandoPedidos = false;
 
 let solicitudesActivas = new Map();
 let solicitudesAceptando = new Set();
-// Rechazos locales: ocultan la oportunidad solo para este repartidor,
-// sin cancelar ni retirar el pedido de la lista global.
-let solicitudesListaRechazadas = new Set();
-let solicitudesListaEsperaCache = new Map();
-let repartidorOcupadoAnterior = null;
 let aceptandoListaEspera = false;
 
 let listenerEstadoRepartidor = null;
@@ -111,25 +109,9 @@ function escucharEstadoRepartidor() {
                     snapshot.data();
 
 
-                const viajeActivo =
-                    datos.viajeActivo;
+                const viajeActivo = datos.viajeActivo;
 
-                const repartidorOcupadoAhora =
-                    datos.estadoServicio !== "disponible" || Boolean(viajeActivo);
-
-                // Si termina el viaje, las solicitudes que el repartidor había ocultado
-                // mientras estaba ocupado vuelven a mostrarse como pedidos entrantes.
-                if (repartidorOcupadoAnterior === true && repartidorOcupadoAhora === false) {
-                    for (const [id, solicitudCache] of solicitudesListaEsperaCache.entries()) {
-                        solicitudesListaRechazadas.delete(id);
-                        mostrarPedidoListaEsperaComoNormal(solicitudCache, false);
-                    }
-                }
-                repartidorOcupadoAnterior = repartidorOcupadoAhora;
-                actualizarEstadoTarjetasListaEspera(repartidorOcupadoAhora);
-
-                // Los repartidores verificados escuchan la lista incluso si están ocupados.
-                // La aceptación sigue bloqueada mientras exista un viaje activo.
+                // El backend solo ofrece solicitudes a repartidores disponibles.
                 if (datos.verificado === true && datos.tipo === "repartidor") {
                     if (!listenerListaEspera) escucharListaEsperaMandaditos();
                 } else if (listenerListaEspera) {
@@ -759,104 +741,50 @@ function escucharSolicitudesAsignadas() {
 function escucharListaEsperaMandaditos() {
     if (!usuarioRepartidor || listenerListaEspera) return;
 
+    // El backend solo entrega al repartidor la oferta que le reservó.
+    // No todos los repartidores escuchan toda la cola ni pueden competir
+    // mostrando el mismo pedido.
     const listaQuery = query(
         collection(db, "listaEsperaMandaditos"),
-        where("estado", "==", "disponible")
+        where("repartidorId", "==", usuarioRepartidor.uid)
     );
 
     listenerListaEspera = onSnapshot(listaQuery, snapshot => {
-        snapshot.docChanges().forEach(async cambio => {
+        snapshot.docChanges().forEach(cambio => {
             const solicitud = {
                 id: cambio.doc.id,
                 ...cambio.doc.data(),
                 esListaEspera: true
             };
 
-            if (cambio.type === "removed" || solicitud.estado !== "disponible") {
-                solicitudesListaEsperaCache.delete(solicitud.id);
-                solicitudesListaRechazadas.delete(solicitud.id);
+            if (cambio.type === "removed" || solicitud.estado !== "ofertado"
+                || solicitud.repartidorId !== usuarioRepartidor.uid) {
                 limpiarSolicitud(solicitud.id);
-                console.log("MOTI GO LISTA: solicitud retirada de Pedidos disponibles", solicitud.id);
                 return;
             }
 
-            if (cambio.type !== "added" && cambio.type !== "modified") return;
-
-            // El documento de lista de espera contiene únicamente datos públicos
-            // de presentación. No se consulta pedidos/{id} desde el repartidor.
-            solicitudesListaEsperaCache.set(solicitud.id, solicitud);
-            if (solicitudesListaRechazadas.has(solicitud.id)) return;
-
-            try {
-                const perfilSnap = await getDoc(doc(db, "usuarios", usuarioRepartidor.uid));
-                if (!perfilSnap.exists()) {
-                    solicitudesListaEsperaCache.delete(solicitud.id);
-                    return;
-                }
-                const perfil = perfilSnap.data();
-                if (perfil.tipo !== "repartidor" || perfil.verificado !== true) {
-                    solicitudesListaEsperaCache.delete(solicitud.id);
-                    return;
-                }
-
-                const gpsSnap = await rtdbGet(
-                    rtdbRef(rtdb, `ubicacionesRepartidores/${usuarioRepartidor.uid}`)
-                );
-                if (!gpsSnap.exists()) {
-                    solicitudesListaEsperaCache.delete(solicitud.id);
-                    return;
-                }
-
-                const gps = gpsSnap.val() || {};
-                if (gps.activo !== true) {
-                    solicitudesListaEsperaCache.delete(solicitud.id);
-                    return;
-                }
-
-                const distancia = distanciaMetrosMotiGo(
-                    Number(gps.latitud),
-                    Number(gps.longitud),
-                    Number(solicitud.puntoRecogida?.latitud),
-                    Number(solicitud.puntoRecogida?.longitud)
-                );
-
-                if (!solicitudesListaEsperaCache.has(solicitud.id)) return;
-
-                if (Number.isFinite(distancia) && distancia <= 5000) {
-                    solicitudesListaEsperaCache.set(solicitud.id, solicitud);
-                    const ocupado =
-                        perfil.estadoServicio !== "disponible" ||
-                        Boolean(perfil.viajeActivo);
-
-                    mostrarPedidoListaEsperaComoNormal(solicitud, ocupado);
-                } else {
-                    solicitudesListaEsperaCache.delete(solicitud.id);
+            const perfilRef = doc(db, "usuarios", usuarioRepartidor.uid);
+            getDoc(perfilRef).then(perfilSnap => {
+                if (!perfilSnap.exists()) return;
+                const perfil = perfilSnap.data() || {};
+                if (perfil.tipo !== "repartidor" || perfil.verificado !== true
+                    || perfil.estadoServicio !== "disponible" || perfil.viajeActivo) {
                     limpiarSolicitud(solicitud.id);
+                    return;
                 }
-            } catch (errorGPS) {
-                console.warn("MOTI GO: no se pudo validar cercanía de solicitud", errorGPS);
-            }
+
+                const pedido = normalizarSolicitudListaEspera(solicitud);
+                mostrarSolicitudPedido(pedido, { esListaEspera: true });
+            }).catch(error => {
+                console.warn("MOTI GO: no se pudo validar la oferta asignada", error);
+            });
         });
     }, error => {
-        if (auth.currentUser) console.error("MOTI GO: error escuchando lista de espera", error);
+        if (auth.currentUser) console.error("MOTI GO: error escuchando ofertas de lista de espera", error);
     });
 }
 
-function distanciaMetrosMotiGo(lat1, lon1, lat2, lon2) {
-    if (![lat1, lon1, lat2, lon2].every(Number.isFinite)) return NaN;
-    const rad = valor => valor * Math.PI / 180;
-    const dLat = rad(lat2 - lat1);
-    const dLon = rad(lon2 - lon1);
-    const a = Math.sin(dLat / 2) ** 2 +
-        Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
-    return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
 function normalizarSolicitudListaEspera(solicitud) {
-    const destino = solicitud.destinoPublico || {};
-    const cantidadProductos = solicitud.cantidadProductosTotal === undefined
-        ? undefined
-        : Math.max(0, Number(solicitud.cantidadProductosTotal || 0));
     return {
         ...solicitud,
         id: solicitud.pedidoId || solicitud.id,
@@ -867,7 +795,7 @@ function normalizarSolicitudListaEspera(solicitud) {
             latitud: undefined,
             longitud: undefined
         },
-        cantidadProductosTotal: cantidadProductos,
+        cantidadProductosTotal: solicitud.cantidadProductosTotal,
         cantidadTiendas: Math.max(1, Number(solicitud.cantidadTiendas || 1)),
         comisiones: {
             repartidor: {
@@ -876,42 +804,6 @@ function normalizarSolicitudListaEspera(solicitud) {
             }
         }
     };
-}
-
-function mostrarPedidoListaEsperaComoNormal(solicitud, ocupado = false) {
-    if (!solicitud?.id || solicitudesListaRechazadas.has(solicitud.id)) return;
-
-    const pedido = normalizarSolicitudListaEspera(solicitud);
-    if (solicitudesActivas.has(pedido.id)) {
-        const registro = solicitudesActivas.get(pedido.id);
-        if (registro?.overlay?.dataset?.listaEspera === "true") {
-            actualizarEstadoTarjetasListaEspera(ocupado);
-        }
-        return;
-    }
-
-    mostrarSolicitudPedido(pedido, {
-        esListaEspera: true,
-        ocupado
-    });
-}
-
-function actualizarEstadoTarjetasListaEspera(ocupado) {
-    for (const [id, registro] of solicitudesActivas.entries()) {
-        const overlay = registro.overlay;
-        if (overlay?.dataset?.listaEspera !== "true") continue;
-
-        const botonAceptar = overlay.querySelector('[data-accion="aceptar"]');
-        if (botonAceptar) {
-            botonAceptar.disabled = Boolean(ocupado);
-            botonAceptar.textContent = ocupado ? "Aceptar al terminar" : "Aceptar pedido";
-            botonAceptar.style.opacity = ocupado ? ".55" : "1";
-            botonAceptar.style.cursor = ocupado ? "not-allowed" : "pointer";
-        }
-
-        const botonOcultar = overlay.querySelector('[data-accion="rechazar-lista"]');
-        if (botonOcultar) botonOcultar.textContent = "Ocultar";
-    }
 }
 
 function detenerMotiGoRepartidor() {
@@ -935,10 +827,6 @@ function detenerMotiGoRepartidor() {
 
     solicitudesActivas.forEach((_, id) => limpiarSolicitud(id));
     solicitudesActivas.clear();
-    solicitudesListaRechazadas.clear();
-    solicitudesListaEsperaCache.clear();
-    repartidorOcupadoAnterior = null;
-
     console.log("🛵 MOTI GO: módulo repartidor detenido por cierre de sesión.");
 }
 
@@ -1110,7 +998,14 @@ function mostrarSolicitudPedido(
     }
 
     const esListaEspera = opciones.esListaEspera === true || pedido.esListaEspera === true;
-    const ocupadoListaEspera = Boolean(opciones.ocupado);
+    const tiempoInicialSolicitud = esListaEspera && pedido.ofertaExpiraEn?.toMillis
+        ? Math.max(0, Math.ceil((pedido.ofertaExpiraEn.toMillis() - Date.now()) / 1000))
+        : TIEMPO_SOLICITUD;
+
+    if (esListaEspera && tiempoInicialSolicitud <= 0) {
+        expirarSolicitud(pedido);
+        return;
+    }
 
     if (
         solicitudesActivas.has(
@@ -1366,7 +1261,6 @@ function mostrarSolicitudPedido(
             </div>
 
 
-            ${esListaEspera ? "" : `
             <div class="moti-go-solicitud-tiempo">
 
                 <div class="moti-go-solicitud-tiempo-texto">
@@ -1375,7 +1269,7 @@ function mostrarSolicitudPedido(
                     </span>
 
                     <strong class="moti-go-contador">
-                        ${TIEMPO_SOLICITUD}s
+                        ${tiempoInicialSolicitud}s
                     </strong>
                 </div>
 
@@ -1386,32 +1280,29 @@ function mostrarSolicitudPedido(
                 </div>
 
             </div>
-            `}
 
             <div class="moti-go-solicitud-botones">
 
                 <button
                     type="button"
                     class="moti-go-btn-rechazar"
-                    data-accion="${esListaEspera ? "rechazar-lista" : "rechazar"}"
+                    data-accion="rechazar"
                 >
                     <span class="material-symbols-outlined">
                         close
                     </span>
-                    ${esListaEspera ? "Ocultar" : "Rechazar"}
+                    Rechazar
                 </button>
 
                 <button
                     type="button"
                     class="moti-go-btn-aceptar"
                     data-accion="aceptar"
-                    ${esListaEspera && ocupadoListaEspera ? "disabled" : ""}
-                    ${esListaEspera && ocupadoListaEspera ? 'style="opacity:.55;cursor:not-allowed;"' : ""}
                 >
                     <span class="material-symbols-outlined">
                         check_circle
                     </span>
-                    ${esListaEspera && ocupadoListaEspera ? "Aceptar al terminar" : "Aceptar pedido"}
+                    Aceptar pedido
                 </button>
 
             </div>
@@ -1442,9 +1333,7 @@ function mostrarSolicitudPedido(
         );
 
     const botonRechazar =
-        overlay.querySelector(
-            '[data-accion="rechazar"], [data-accion="rechazar-lista"]'
-        );
+        overlay.querySelector('[data-accion="rechazar"]');
 
     if (botonAceptar) {
         botonAceptar.addEventListener("click", () => {
@@ -1454,36 +1343,28 @@ function mostrarSolicitudPedido(
     }
 
     if (botonRechazar) {
-        botonRechazar.addEventListener("click", () => {
-            if (esListaEspera) {
-                solicitudesListaRechazadas.add(pedido.id);
-                limpiarSolicitud(pedido.id);
-                mostrarAviso("Solicitud ocultada", "Seguirá disponible para otros repartidores.");
-            } else {
-                rechazarPedido(pedido);
-            }
-        });
+        botonRechazar.addEventListener("click", () => rechazarPedido(pedido));
     }
+
+    let segundos = esListaEspera ? tiempoInicialSolicitud : TIEMPO_SOLICITUD;
+    const contador = overlay.querySelector(".moti-go-contador");
+    const barra = overlay.querySelector(".moti-go-barra-tiempo-progreso");
 
     let intervalo = null;
-    if (!esListaEspera) {
-        let segundos = TIEMPO_SOLICITUD;
-        const contador = overlay.querySelector(".moti-go-contador");
-        const barra = overlay.querySelector(".moti-go-barra-tiempo-progreso");
+    const actualizarContador = () => {
+        segundos--;
+        if (contador) contador.textContent = `${Math.max(0, segundos)}s`;
+        if (barra) {
+            const porcentaje = Math.max(0, (segundos / TIEMPO_SOLICITUD) * 100);
+            barra.style.width = `${porcentaje}%`;
+        }
+        if (segundos <= 0) {
+            if (intervalo) clearInterval(intervalo);
+            expirarSolicitud(pedido);
+        }
+    };
 
-        intervalo = setInterval(() => {
-            segundos--;
-            if (contador) contador.textContent = `${Math.max(0, segundos)}s`;
-            if (barra) {
-                const porcentaje = Math.max(0, (segundos / TIEMPO_SOLICITUD) * 100);
-                barra.style.width = `${porcentaje}%`;
-            }
-            if (segundos <= 0) {
-                clearInterval(intervalo);
-                expirarSolicitud(pedido);
-            }
-        }, 1000);
-    }
+    intervalo = setInterval(actualizarContador, 1000);
 
     solicitudesActivas.set(
         pedido.id,
@@ -1502,7 +1383,7 @@ function mostrarSolicitudPedido(
 // EXPIRAR SOLICITUD
 // =====================================================
 
-function expirarSolicitud(
+async function expirarSolicitud(
     pedido
 ) {
 
@@ -1522,22 +1403,20 @@ function expirarSolicitud(
     );
 
 
-    limpiarSolicitud(
-        pedido.id
-    );
+    limpiarSolicitud(pedido.id);
 
+    if (pedido.esListaEspera === true) {
+        try {
+            const responder = httpsCallable(functions, "motiGoResponderOfertaListaEspera");
+            await responder({ pedidoId: pedido.id, accion: "expirar" });
+        } catch (error) {
+            console.error("MOTI GO: no se pudo liberar la oferta expirada", error);
+        }
+        mostrarAvisoSolicitudExpirada();
+        return;
+    }
 
-    // IMPORTANTE:
-    //
-    // No modificamos el pedido desde aquí.
-    //
-    // El dispatcher es quien controla el
-    // tiempo de cada candidato.
-    //
-    // Cuando cambie el estado de Firebase,
-    // el listener retirará la solicitud.
-
-
+    // El dispatcher normal conserva su propio control de vencimiento.
     mostrarAvisoSolicitudExpirada();
 
 }
@@ -1657,12 +1536,6 @@ async function aceptarPedido(
                 fechaAsignacion: serverTimestamp(), actualizadoEn: serverTimestamp()
             });
             await batch.commit();
-            solicitudesListaEsperaCache.delete(pedido.id);
-            solicitudesListaRechazadas.delete(pedido.id);
-            if (listenerListaEspera) {
-                listenerListaEspera();
-                listenerListaEspera = null;
-            }
             const pedidoCompleto = await getDoc(pedidoRef);
             if (!pedidoCompleto.exists()) throw new Error("El pedido no está disponible después de aceptarlo.");
             pedidoActual = { id: pedido.id, ...pedidoCompleto.data() };
@@ -1869,9 +1742,15 @@ async function rechazarPedido(
 
 
     if (pedido.esListaEspera === true) {
-        solicitudesListaRechazadas.add(pedido.id);
         limpiarSolicitud(pedido.id);
-        mostrarAviso("Solicitud rechazada", "El pedido del cliente permanece disponible para otros repartidores.");
+        try {
+            const responder = httpsCallable(functions, "motiGoResponderOfertaListaEspera");
+            await responder({ pedidoId: pedido.id, accion: "rechazar" });
+            mostrarAviso("Solicitud rechazada", "El pedido conserva su lugar en la lista y se ofrecerá al siguiente repartidor elegible.");
+        } catch (error) {
+            console.error("MOTI GO: no se pudo rechazar la oferta de lista de espera", error);
+            mostrarAviso("No se pudo rechazar", "Revisa tu conexión. La oferta se liberará automáticamente al vencer.");
+        }
         return;
     }
 

@@ -153,7 +153,7 @@ let configuracionMOTI = {
     maximoRepartidor: 60,
     comisionTiendaPorcentaje: 10,
     comisionFundadorPorcentaje: 100,
-    listaEsperaMandaditosActiva: false
+    listaEsperaMandaditosActiva: true
 };
 
 
@@ -10705,20 +10705,37 @@ async function cargarConfiguracion() {
             );
 
 
-        if (
-            snapshot.exists()
-        ) {
+        if (snapshot.exists()) {
+
+            const datosGuardados = snapshot.data() || {};
 
             configuracionMOTI = {
-
                 ...configuracionMOTI,
-
-                ...snapshot.data()
-
+                ...datosGuardados
             };
 
-        }
+            // Si el campo nunca se configuró, iniciar la función activada.
+            // Una decisión explícita false guardada por el administrador se respeta.
+            if (!Object.prototype.hasOwnProperty.call(datosGuardados, "listaEsperaMandaditosActiva")) {
+                await setDoc(referencia, {
+                    listaEsperaMandaditosActiva: true,
+                    listaEsperaMandaditosActualizadaEn: serverTimestamp(),
+                    listaEsperaMandaditosActualizadaPor: auth.currentUser?.uid || null
+                }, { merge: true });
+                configuracionMOTI.listaEsperaMandaditosActiva = true;
+            }
 
+        } else {
+
+            // Crear únicamente el ajuste faltante; no sobrescribe otras configuraciones.
+            await setDoc(referencia, {
+                listaEsperaMandaditosActiva: true,
+                listaEsperaMandaditosActualizadaEn: serverTimestamp(),
+                listaEsperaMandaditosActualizadaPor: auth.currentUser?.uid || null
+            }, { merge: true });
+            configuracionMOTI.listaEsperaMandaditosActiva = true;
+
+        }
 
         cargarValoresConfiguracion();
 

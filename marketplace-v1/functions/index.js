@@ -5,6 +5,7 @@ import { onDocumentWritten, onDocumentCreated } from 'firebase-functions/v2/fire
 import { defineSecret } from 'firebase-functions/params';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { getMessaging } from 'firebase-admin/messaging';
+import { getDatabase } from 'firebase-admin/database';
 import crypto from 'node:crypto';
 
 initializeApp();
@@ -525,3 +526,447 @@ export const marketplaceActualizarPedidoPorRecepciones = onDocumentWritten({regi
 export const marketplaceNotificarRuta = onDocumentWritten({region:REGION,document:'marketplaceRutas/{rutaId}'},async event=>{const before=event.data?.before?.data(),after=event.data?.after?.data();if(!after||!after.repartidorId)return;if(before?.repartidorId===after.repartidorId&&before?.estado===after.estado)return;if(after.estado==='asignada')await addNotification(after.repartidorId,'Nueva ruta de Marketplace',`Se te asignó la ruta ${after.folio||event.params.rutaId} con ${(after.paradas||[]).length} paradas.`,{rutaId:event.params.rutaId,tipoRuta:after.tipo||'entrega'});});
 
 export const marketplaceActualizarValoraciones = onDocumentCreated({region:REGION,document:'marketplaceResenas/{resenaId}'},async event=>{const r=event.data?.data();if(!r?.productoId)return;const productRef=db.doc(`marketplaceProductos/${r.productoId}`);const reviews=await db.collection('marketplaceResenas').where('productoId','==',r.productoId).get();const vals=reviews.docs.map(d=>Number(d.data().calificacion)||0).filter(n=>n>=1&&n<=5);if(!vals.length)return;await productRef.update({ratingPromedio:Math.round(vals.reduce((a,b)=>a+b,0)/vals.length*10)/10,totalResenas:vals.length,actualizadoEn:FieldValue.serverTimestamp()});});
+
+
+// =====================================================
+// MOTOR CENTRAL DE LISTA DE ESPERA DE MANDADITOS
+// - FIFO por creadoEn.
+// - Una oferta activa por pedido y por repartidor.
+// - Usa los criterios del radar MOTI GO (radios progresivos,
+//   distancia y rotación por viajesHoy).
+// - El pedido completo nunca se expone en la colección pública.
+// =====================================================
+
+const motiRtdb = getDatabase(undefined, 'https://moti-go-c562c-default-rtdb.firebaseio.com');
+const LISTA_ESPERA_TIEMPO_OFERTA_MS = 15000;
+const LISTA_ESPERA_LOCK_MS = 120000;
+
+function motiDistanciaMetros(a, b) {
+  if (![a?.latitud, a?.longitud, b?.latitud, b?.longitud].every(v => Number.isFinite(Number(v)))) return null;
+  const rad = v => Number(v) * Math.PI / 180;
+  const dLat = rad(Number(b.latitud) - Number(a.latitud));
+  const dLon = rad(Number(b.longitud) - Number(a.longitud));
+  const x = Math.sin(dLat / 2) ** 2
+    + Math.cos(rad(Number(a.latitud))) * Math.cos(rad(Number(b.latitud))) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
+
+function motiPuntajeRadar(distancia, viajesHoy) {
+  let puntos = distancia <= 300 ? 100
+    : distancia <= 500 ? 80
+    : distancia <= 1000 ? 60
+    : distancia <= 2000 ? 40 : 20;
+  const viajes = Number(viajesHoy || 0);
+  puntos += viajes === 0 ? 60
+    : viajes === 1 ? 55
+    : viajes === 2 ? 50
+    : viajes === 3 ? 45
+    : viajes === 4 ? 40
+    : viajes === 5 ? 35
+    : viajes === 6 ? 30
+    : viajes === 7 ? 25
+    : viajes === 8 ? 20
+    : viajes === 9 ? 15 : 10;
+  return puntos;
+}
+
+function motiFechaMs(value) {
+  if (value?.toMillis) return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  const parsed = Date.parse(value || '');
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+async function motiLiberarOfertaListaEspera(pedidoId, repartidorId, motivo = 'expirada') {
+  const waitRef = db.doc(`listaEsperaMandaditos/${pedidoId}`);
+  const driverRef = db.doc(`usuarios/${repartidorId}`);
+  return db.runTransaction(async tx => {
+    const [waitSnap, driverSnap] = await Promise.all([tx.get(waitRef), tx.get(driverRef)]);
+    if (!waitSnap.exists) return false;
+    const wait = waitSnap.data();
+    if (wait.estado !== 'ofertado' || wait.repartidorId !== repartidorId) return false;
+
+    tx.update(waitRef, {
+      estado: 'disponible',
+      repartidorId: FieldValue.delete(),
+      repartidorNombre: FieldValue.delete(),
+      ofertaExpiraEn: FieldValue.delete(),
+      ofertaToken: FieldValue.delete(),
+      rechazadosPor: FieldValue.arrayUnion(repartidorId),
+      ultimoIntentoEn: FieldValue.serverTimestamp(),
+      ultimoIntentoMotivo: motivo,
+      actualizadoEn: FieldValue.serverTimestamp()
+    });
+
+    if (driverSnap.exists && driverSnap.data()?.listaEsperaOfertaActiva === pedidoId) {
+      tx.update(driverRef, {
+        listaEsperaOfertaActiva: FieldValue.delete(),
+        listaEsperaOfertaEn: FieldValue.delete(),
+        actualizadoEn: FieldValue.serverTimestamp()
+      });
+    }
+    return true;
+  });
+}
+
+async function motiProcesarColaListaEspera() {
+  const configSnap = await db.doc('configuracion/motigo').get();
+  if (!configSnap.exists || configSnap.data()?.listaEsperaMandaditosActiva !== true) {
+    return { procesada: false, motivo: 'desactivada' };
+  }
+
+  const lockRef = db.doc('motiGoControl/listaEsperaDispatcher');
+  const token = crypto.randomUUID();
+  const adquirido = await db.runTransaction(async tx => {
+    const snap = await tx.get(lockRef);
+    const actual = snap.exists ? snap.data() : {};
+    if (actual.leaseHasta && actual.leaseHasta.toMillis() > Date.now()) {
+      tx.set(lockRef, {
+        reintentar: true,
+        actualizadoEn: FieldValue.serverTimestamp()
+      }, { merge: true });
+      return false;
+    }
+    tx.set(lockRef, {
+      token,
+      reintentar: false,
+      leaseHasta: Timestamp.fromMillis(Date.now() + LISTA_ESPERA_LOCK_MS),
+      actualizadoEn: FieldValue.serverTimestamp()
+    }, { merge: true });
+    return true;
+  });
+
+  if (!adquirido) return { procesada: false, motivo: 'dispatcher_ocupado' };
+
+  let ofertasCreadas = 0;
+  try {
+    const [waitSnap, driversSnap] = await Promise.all([
+      db.collection('listaEsperaMandaditos').where('estado', '==', 'disponible').get(),
+      db.collection('usuarios').where('tipo', '==', 'repartidor').get()
+    ]);
+
+    const cola = waitSnap.docs.slice().sort((a, b) =>
+      motiFechaMs(a.data()?.creadoEn) - motiFechaMs(b.data()?.creadoEn)
+      || a.id.localeCompare(b.id)
+    );
+
+    const solicitudesNormalesSnap = await db.collection('pedidos')
+      .where('estado', '==', 'solicitud_repartidor').get();
+    const repartidoresConOfertaNormal = new Set(
+      solicitudesNormalesSnap.docs.map(d => d.data()?.repartidorId).filter(Boolean)
+    );
+
+    let repartidores = await Promise.all(driversSnap.docs.map(async driverDoc => {
+      const perfil = driverDoc.data() || {};
+      if (perfil.verificado !== true || perfil.estadoServicio !== 'disponible'
+        || perfil.viajeActivo || perfil.listaEsperaOfertaActiva
+        || repartidoresConOfertaNormal.has(driverDoc.id)) return null;
+
+      try {
+        const gpsSnap = await motiRtdb.ref(`ubicacionesRepartidores/${driverDoc.id}`).get();
+        const gps = gpsSnap.exists() ? gpsSnap.val() || {} : {};
+        if (gps.activo !== true) return null;
+        const latitud = Number(gps.latitud);
+        const longitud = Number(gps.longitud);
+        if (!Number.isFinite(latitud) || !Number.isFinite(longitud)
+          || latitud < -90 || latitud > 90 || longitud < -180 || longitud > 180) return null;
+
+        return {
+          id: driverDoc.id,
+          nombre: String(perfil.nombre || '').slice(0, 100),
+          perfil,
+          latitud,
+          longitud,
+          ubicacionActiva: true,
+          disponibleDesde: motiFechaMs(perfil.listaEsperaDisponibleDesde || perfil.actualizadoEn)
+        };
+      } catch (error) {
+        console.warn('MOTI LISTA: no se pudo leer GPS del repartidor', driverDoc.id, error?.message || error);
+        return null;
+      }
+    }));
+
+    repartidores = repartidores.filter(Boolean).sort((a, b) =>
+      a.disponibleDesde - b.disponibleDesde || a.id.localeCompare(b.id)
+    );
+
+    for (const waitDoc of cola) {
+      if (!repartidores.length) break;
+      const wait = waitDoc.data() || {};
+      const pedidoRef = db.doc(`pedidos/${wait.pedidoId || waitDoc.id}`);
+      const pedidoSnap = await pedidoRef.get();
+
+      if (!pedidoSnap.exists) {
+        await waitDoc.ref.update({
+          estado: 'cancelado',
+          motivoRetiro: 'pedido_inexistente',
+          actualizadoEn: FieldValue.serverTimestamp()
+        });
+        continue;
+      }
+
+      const pedido = pedidoSnap.data() || {};
+      if (pedido.estado !== 'sin_repartidor'
+        || pedido.canceladoPor === 'cliente'
+        || pedido.canceladoEn
+        || (pedido.repartidorId && pedido.repartidorId !== null)) {
+        await waitDoc.ref.update({
+          estado: pedido.estado === 'cancelado' ? 'cancelado' : 'retirado',
+          motivoRetiro: pedido.estado || 'pedido_no_disponible',
+          actualizadoEn: FieldValue.serverTimestamp()
+        });
+        continue;
+      }
+
+      const destino = {
+        latitud: Number(pedido.destino?.latitud),
+        longitud: Number(pedido.destino?.longitud)
+      };
+      if (![destino.latitud, destino.longitud].every(Number.isFinite)) continue;
+
+      const rechazados = Array.isArray(wait.rechazadosPor) ? wait.rechazadosPor : [];
+      let candidatos = repartidores
+        .filter(r => !rechazados.includes(r.id))
+        .map(r => ({
+          ...r,
+          distancia: Math.round(motiDistanciaMetros(destino, r) ?? NaN)
+        }))
+        .filter(r => Number.isFinite(r.distancia));
+
+      let dentroDelRadio = [];
+      let radioElegido = 5000;
+      for (const radio of [300, 500, 1000, 2000, 5000]) {
+        const encontrados = candidatos.filter(r => r.distancia <= radio);
+        if (encontrados.length) {
+          dentroDelRadio = encontrados;
+          radioElegido = radio;
+          break;
+        }
+      }
+
+      // Igual que el motor normal: el filtro de rutas especiales se aplica
+      // después de elegir el primer radio que tenga candidatos.
+      if (pedido.tipoViaje === 'especial') {
+        dentroDelRadio = dentroDelRadio.filter(r =>
+          Array.isArray(r.perfil.rutasEspeciales)
+          && r.perfil.rutasEspeciales.some(route =>
+            route?.destino === pedido.destino?.localidad && route?.activo === true
+          )
+        );
+      }
+      if (!dentroDelRadio.length) continue;
+
+      dentroDelRadio.sort((a, b) =>
+        // Dentro del radio elegido, respeta primero quién pasó antes a disponible.
+        // El puntaje del radar desempata sin sacar al repartidor de los criterios.
+        a.disponibleDesde - b.disponibleDesde
+        || motiPuntajeRadar(b.distancia, b.perfil.viajesHoy)
+          - motiPuntajeRadar(a.distancia, a.perfil.viajesHoy)
+        || a.distancia - b.distancia
+        || a.id.localeCompare(b.id)
+      );
+
+      let asignado = false;
+      for (const candidato of dentroDelRadio) {
+        const waitRef = waitDoc.ref;
+        const driverRef = db.doc(`usuarios/${candidato.id}`);
+        const resultado = await db.runTransaction(async tx => {
+          const [actualWaitSnap, actualPedidoSnap, actualDriverSnap, normalQuerySnap] = await Promise.all([
+            tx.get(waitRef),
+            tx.get(pedidoRef),
+            tx.get(driverRef),
+            tx.get(db.collection('pedidos').where('repartidorId', '==', candidato.id))
+          ]);
+
+          if (!actualWaitSnap.exists || !actualPedidoSnap.exists || !actualDriverSnap.exists) return false;
+          const actualWait = actualWaitSnap.data();
+          const actualPedido = actualPedidoSnap.data();
+          const actualDriver = actualDriverSnap.data();
+          const tieneOfertaNormal = normalQuerySnap.docs.some(d => d.data()?.estado === 'solicitud_repartidor');
+
+          if (actualWait.estado !== 'disponible'
+            || (Array.isArray(actualWait.rechazadosPor) && actualWait.rechazadosPor.includes(candidato.id))
+            || actualPedido.estado !== 'sin_repartidor'
+            || actualPedido.canceladoPor === 'cliente'
+            || actualPedido.canceladoEn
+            || (actualPedido.repartidorId && actualPedido.repartidorId !== null)
+            || actualDriver.tipo !== 'repartidor'
+            || actualDriver.verificado !== true
+            || actualDriver.estadoServicio !== 'disponible'
+            || actualDriver.viajeActivo
+            || actualDriver.listaEsperaOfertaActiva
+            || tieneOfertaNormal) return false;
+
+          tx.update(waitRef, {
+            estado: 'ofertado',
+            repartidorId: candidato.id,
+            repartidorNombre: candidato.nombre,
+            ofertaCreadaEn: FieldValue.serverTimestamp(),
+            ofertaExpiraEn: Timestamp.fromMillis(Date.now() + LISTA_ESPERA_TIEMPO_OFERTA_MS),
+            ofertaToken: crypto.randomUUID(),
+            radioRadarMetros: radioElegido,
+            actualizadoEn: FieldValue.serverTimestamp()
+          });
+          tx.update(driverRef, {
+            listaEsperaOfertaActiva: waitDoc.id,
+            listaEsperaOfertaEn: FieldValue.serverTimestamp()
+          });
+          return true;
+        });
+
+        if (resultado) {
+          ofertasCreadas++;
+          repartidores = repartidores.filter(r => r.id !== candidato.id);
+          asignado = true;
+          break;
+        }
+      }
+
+      // Si no hay candidato para esta solicitud, permanece en su posición.
+      if (!asignado) continue;
+    }
+
+    return { procesada: true, ofertasCreadas, pedidosEnCola: cola.length };
+  } finally {
+    const debeReintentar = await db.runTransaction(async tx => {
+      const snap = await tx.get(lockRef);
+      if (!snap.exists || snap.data()?.token !== token) return false;
+      const reintentar = snap.data()?.reintentar === true;
+      tx.set(lockRef, {
+        token: FieldValue.delete(),
+        reintentar: false,
+        leaseHasta: Timestamp.fromMillis(0),
+        actualizadoEn: FieldValue.serverTimestamp()
+      }, { merge: true });
+      return reintentar;
+    });
+    if (debeReintentar) {
+      await motiProcesarColaListaEspera();
+    }
+  }
+}
+
+export const motiGoListaEsperaNuevaSolicitud = onDocumentCreated(
+  { document: 'listaEsperaMandaditos/{pedidoId}', region: REGION },
+  async () => motiProcesarColaListaEspera()
+);
+
+export const motiGoListaEsperaEstadoRepartidor = onDocumentWritten(
+  { document: 'usuarios/{uid}', region: REGION },
+  async event => {
+    const before = event.data?.before?.exists ? event.data.before.data() : {};
+    const after = event.data?.after?.exists ? event.data.after.data() : null;
+    if (!after || after.tipo !== 'repartidor') return;
+
+    if (after.estadoServicio === 'disponible' && after.verificado === true
+      && (before.estadoServicio !== 'disponible' || before.verificado !== true)) {
+      await db.doc(`usuarios/${event.params.uid}`).set({
+        listaEsperaDisponibleDesde: FieldValue.serverTimestamp()
+      }, { merge: true });
+      await motiProcesarColaListaEspera();
+      return;
+    }
+
+    if ((after.estadoServicio !== 'disponible' || after.verificado !== true) && after.listaEsperaOfertaActiva) {
+      await motiLiberarOfertaListaEspera(
+        after.listaEsperaOfertaActiva,
+        event.params.uid,
+        'repartidor_ocupado'
+      );
+      await motiProcesarColaListaEspera();
+    }
+  }
+);
+
+export const motiGoListaEsperaCambios = onDocumentWritten(
+  { document: 'listaEsperaMandaditos/{pedidoId}', region: REGION },
+  async event => {
+    const before = event.data?.before?.exists ? event.data.before.data() : {};
+    const after = event.data?.after?.exists ? event.data.after.data() : null;
+    if (!after || before.estado === after.estado) return;
+
+    if (['asignado', 'cancelado', 'retirado'].includes(after.estado) && after.repartidorId) {
+      const driverRef = db.doc(`usuarios/${after.repartidorId}`);
+      const driverSnap = await driverRef.get();
+      if (after.estado === 'asignado' && driverSnap.exists) {
+        await driverRef.set({
+          estadoServicio: 'ocupado',
+          viajeActivo: {
+            pedidoId: event.params.pedidoId,
+            estado: 'asignado',
+            iniciadoEn: FieldValue.serverTimestamp()
+          },
+          listaEsperaOfertaActiva: FieldValue.delete(),
+          listaEsperaOfertaEn: FieldValue.delete(),
+          actualizadoEn: FieldValue.serverTimestamp()
+        }, { merge: true });
+      } else if (driverSnap.exists && driverSnap.data()?.listaEsperaOfertaActiva === event.params.pedidoId) {
+        await driverRef.update({
+          listaEsperaOfertaActiva: FieldValue.delete(),
+          listaEsperaOfertaEn: FieldValue.delete(),
+          actualizadoEn: FieldValue.serverTimestamp()
+        });
+      }
+      if (after.estado === 'cancelado' || after.estado === 'retirado') {
+        await db.doc(`listaEsperaMandaditos/${event.params.pedidoId}`).update({
+          repartidorId: FieldValue.delete(),
+          repartidorNombre: FieldValue.delete(),
+          ofertaExpiraEn: FieldValue.delete(),
+          ofertaToken: FieldValue.delete(),
+          actualizadoEn: FieldValue.serverTimestamp()
+        });
+      }
+      if (after.estado === 'asignado') {
+        await motiProcesarColaListaEspera();
+        return;
+      }
+    }
+
+    if (after.estado === 'disponible' || after.estado === 'cancelado' || after.estado === 'retirado') {
+      await motiProcesarColaListaEspera();
+    }
+  }
+);
+
+export const motiGoResponderOfertaListaEspera = onCall(
+  { region: REGION },
+  async request => {
+    const uid = requireAuth(request);
+    const pedidoId = String(request.data?.pedidoId || '');
+    const accion = String(request.data?.accion || '');
+    if (!pedidoId || !['rechazar', 'expirar'].includes(accion)) {
+      throw new HttpsError('invalid-argument', 'Solicitud de respuesta inválida.');
+    }
+
+    const driverSnap = await db.doc(`usuarios/${uid}`).get();
+    if (!driverSnap.exists || driverSnap.data()?.tipo !== 'repartidor'
+      || driverSnap.data()?.verificado !== true) {
+      throw new HttpsError('permission-denied', 'Solo un repartidor verificado puede responder esta solicitud.');
+    }
+
+    const liberada = await motiLiberarOfertaListaEspera(pedidoId, uid, accion);
+    if (liberada) await motiProcesarColaListaEspera();
+    return { ok: true, liberada };
+  }
+);
+
+export const motiGoListaEsperaVigilarExpiraciones = onSchedule(
+  { region: REGION, schedule: 'every 1 minutes', timeZone: 'America/Mexico_City' },
+  async () => {
+    const ahora = Timestamp.now();
+    const ofertasActivas = await db.collection('listaEsperaMandaditos')
+      .where('estado', '==', 'ofertado')
+      .limit(200)
+      .get();
+
+    for (const docSnap of ofertasActivas.docs) {
+      const data = docSnap.data() || {};
+      const expira = data.ofertaExpiraEn?.toMillis?.() || 0;
+      const uid = data.repartidorId;
+      if (uid && expira > 0 && expira <= ahora.toMillis()) {
+        await motiLiberarOfertaListaEspera(docSnap.id, uid, 'expirada');
+      }
+    }
+    await motiProcesarColaListaEspera();
+  }
+);
