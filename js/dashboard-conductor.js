@@ -2820,7 +2820,9 @@ let listenerPedidosDisponibles =
     null;
 
 let listenerListaEsperaDisponibles = null;
+let listenerColaListaEsperaDashboard = null;
 let ofertasListaEsperaDashboard = [];
+let pedidosColaListaEsperaDashboard = [];
 
 
 function iniciarPedidosDisponibles() {
@@ -2930,6 +2932,33 @@ function iniciarOfertasListaEsperaDisponibles(uid) {
         where("repartidorId", "==", uid)
     );
 
+    // Escucha las solicitudes que aún están disponibles en la cola.
+    // Las reglas Firestore solo permiten esta lectura a repartidores verificados.
+    const colaQuery = query(
+        collection(db, "listaEsperaMandaditos"),
+        where("estado", "==", "disponible")
+    );
+
+    if (listenerColaListaEsperaDashboard) {
+        listenerColaListaEsperaDashboard();
+        listenerColaListaEsperaDashboard = null;
+    }
+
+    listenerColaListaEsperaDashboard = onSnapshot(colaQuery, snapshot => {
+        pedidosColaListaEsperaDashboard = snapshot.docs
+            .map(docSnap => ({ id: docSnap.id, ...docSnap.data() }))
+            .filter(pedido => pedido.estado === "disponible")
+            .sort((a, b) => {
+                const ta = a.creadoEn?.toMillis?.() || 0;
+                const tb = b.creadoEn?.toMillis?.() || 0;
+                return ta - tb;
+            });
+
+        renderizarOfertasListaEsperaDashboard();
+    }, error => {
+        console.error("MOTI GO: error cargando la cola pública de lista de espera:", error);
+    });
+
     listenerListaEsperaDisponibles = onSnapshot(ofertasQuery, snapshot => {
         ofertasListaEsperaDashboard = snapshot.docs
             .map(docSnap => ({ id: docSnap.id, ...docSnap.data() }))
@@ -2952,30 +2981,24 @@ function renderizarOfertasListaEsperaDashboard() {
     if (!container) return;
 
     container.querySelectorAll(".moti-go-lista-espera-card").forEach(card => card.remove());
+    const escapar = valor => String(valor ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
-    ofertasListaEsperaDashboard.forEach(oferta => {
+    // La cola general es informativa: no reserva ni permite aceptar el pedido.
+    pedidosColaListaEsperaDashboard.forEach(pedido => {
         const card = document.createElement("div");
         card.className = "dashboard-card moti-go-lista-espera-card";
-        card.dataset.pedidoId = String(oferta.pedidoId || oferta.id || "");
-
-        const escapar = valor => String(valor ?? "")
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;");
-
-        const folio = escapar(oferta.folio || String(oferta.pedidoId || oferta.id).slice(0, 8));
-        const recogida = escapar(oferta.localidadRecogida || "Punto de recogida");
-        const ganancia = Number(oferta.gananciaRepartidor || 0);
-        const distancia = Number(oferta.distanciaKm || 0);
-        const tiendas = Math.max(1, Number(oferta.cantidadTiendas || 1));
-        const productos = Math.max(0, Number(oferta.cantidadProductosTotal || 0));
-
+        card.dataset.pedidoId = String(pedido.pedidoId || pedido.id || "");
+        const folio = escapar(pedido.folio || String(pedido.pedidoId || pedido.id).slice(0, 8));
+        const recogida = escapar(pedido.localidadRecogida || "Punto de recogida");
+        const tiendas = Math.max(1, Number(pedido.cantidadTiendas || 1));
+        const productos = Math.max(0, Number(pedido.cantidadProductosTotal || 0));
+        const ganancia = Number(pedido.gananciaRepartidor || 0);
+        const distancia = Number(pedido.distanciaKm || 0);
         card.innerHTML = `
             <div class="dashboard-card-title">
                 <strong>Pedido ${folio}</strong>
-                <span class="badge badge-warning">Lista de espera</span>
+                <span class="badge badge-warning">En lista de espera</span>
             </div>
             <div class="pedido-info">
                 <div class="pedido-info-item"><span>Recogida</span><strong>${recogida}</strong></div>
@@ -2984,7 +3007,38 @@ function renderizarOfertasListaEsperaDashboard() {
                 <div class="pedido-info-item"><span>Distancia</span><strong>${distancia > 0 ? `${distancia.toFixed(1)} km` : "Por confirmar"}</strong></div>
             </div>
             <div class="pedido-total">
-                <span>Oferta enviada a tu solicitud emergente</span>
+                <span>Pendiente de asignación automática</span>
+                <strong class="text-success">${formatearDinero(ganancia)}</strong>
+            </div>
+            <small style="display:block;margin-top:8px;color:#777">Aún no está asignado a ningún repartidor.</small>
+        `;
+        container.appendChild(card);
+    });
+
+    // Las ofertas asignadas mantienen el flujo emergente existente.
+    ofertasListaEsperaDashboard.forEach(oferta => {
+        const card = document.createElement("div");
+        card.className = "dashboard-card moti-go-lista-espera-card";
+        card.dataset.pedidoId = String(oferta.pedidoId || oferta.id || "");
+        const folio = escapar(oferta.folio || String(oferta.pedidoId || oferta.id).slice(0, 8));
+        const recogida = escapar(oferta.localidadRecogida || "Punto de recogida");
+        const ganancia = Number(oferta.gananciaRepartidor || 0);
+        const distancia = Number(oferta.distanciaKm || 0);
+        const tiendas = Math.max(1, Number(oferta.cantidadTiendas || 1));
+        const productos = Math.max(0, Number(oferta.cantidadProductosTotal || 0));
+        card.innerHTML = `
+            <div class="dashboard-card-title">
+                <strong>Pedido ${folio}</strong>
+                <span class="badge badge-warning">Oferta para ti</span>
+            </div>
+            <div class="pedido-info">
+                <div class="pedido-info-item"><span>Recogida</span><strong>${recogida}</strong></div>
+                <div class="pedido-info-item"><span>Productos</span><strong>${productos}</strong></div>
+                <div class="pedido-info-item"><span>Tiendas</span><strong>${tiendas}</strong></div>
+                <div class="pedido-info-item"><span>Distancia</span><strong>${distancia > 0 ? `${distancia.toFixed(1)} km` : "Por confirmar"}</strong></div>
+            </div>
+            <div class="pedido-total">
+                <span>Oferta enviada; revisa la solicitud emergente</span>
                 <strong class="text-success">${formatearDinero(ganancia)}</strong>
             </div>
         `;
@@ -2993,8 +3047,8 @@ function renderizarOfertasListaEsperaDashboard() {
 
     const contador = document.getElementById("pedidosDisponiblesCount");
     if (contador) {
-        const normales = Number(contador.dataset.pedidosNormales || contador.textContent || 0);
-        contador.textContent = String(normales + ofertasListaEsperaDashboard.length);
+        const normales = Number(contador.dataset.pedidosNormales || 0);
+        contador.textContent = String(normales + pedidosColaListaEsperaDashboard.length + ofertasListaEsperaDashboard.length);
     }
 }
 
@@ -3029,7 +3083,7 @@ function renderizarPedidosDisponibles(
     if (contador) {
         contador.dataset.pedidosNormales = String(pedidos.length);
         contador.textContent = String(
-            pedidos.length + ofertasListaEsperaDashboard.length
+            pedidos.length + pedidosColaListaEsperaDashboard.length + ofertasListaEsperaDashboard.length
         );
     }
 
