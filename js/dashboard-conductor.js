@@ -2819,6 +2819,9 @@ activeTripCard.style.display =
 let listenerPedidosDisponibles =
     null;
 
+let listenerListaEsperaDisponibles = null;
+let ofertasListaEsperaDashboard = [];
+
 
 function iniciarPedidosDisponibles() {
 
@@ -2846,6 +2849,7 @@ function iniciarPedidosDisponibles() {
     const uid =
         user.uid;
 
+    iniciarOfertasListaEsperaDisponibles(uid);
 
     const pedidosQuery =
         query(
@@ -2912,6 +2916,89 @@ function iniciarPedidosDisponibles() {
 }
 
 // =========================================================
+// ESCUCHAR OFERTAS DE LISTA DE ESPERA PARA ESTE REPARTIDOR
+// =========================================================
+
+function iniciarOfertasListaEsperaDisponibles(uid) {
+    if (listenerListaEsperaDisponibles) {
+        listenerListaEsperaDisponibles();
+        listenerListaEsperaDisponibles = null;
+    }
+
+    const ofertasQuery = query(
+        collection(db, "listaEsperaMandaditos"),
+        where("repartidorId", "==", uid)
+    );
+
+    listenerListaEsperaDisponibles = onSnapshot(ofertasQuery, snapshot => {
+        ofertasListaEsperaDashboard = snapshot.docs
+            .map(docSnap => ({ id: docSnap.id, ...docSnap.data() }))
+            .filter(oferta => oferta.estado === "ofertado"
+                && oferta.repartidorId === uid)
+            .sort((a, b) => {
+                const ta = a.ofertaCreadaEn?.toMillis?.() || 0;
+                const tb = b.ofertaCreadaEn?.toMillis?.() || 0;
+                return ta - tb;
+            });
+
+        renderizarOfertasListaEsperaDashboard();
+    }, error => {
+        console.error("MOTI GO: error cargando ofertas en Pedidos disponibles:", error);
+    });
+}
+
+function renderizarOfertasListaEsperaDashboard() {
+    const container = document.getElementById("pedidosContainer");
+    if (!container) return;
+
+    container.querySelectorAll(".moti-go-lista-espera-card").forEach(card => card.remove());
+
+    ofertasListaEsperaDashboard.forEach(oferta => {
+        const card = document.createElement("div");
+        card.className = "dashboard-card moti-go-lista-espera-card";
+        card.dataset.pedidoId = String(oferta.pedidoId || oferta.id || "");
+
+        const escapar = valor => String(valor ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+
+        const folio = escapar(oferta.folio || String(oferta.pedidoId || oferta.id).slice(0, 8));
+        const recogida = escapar(oferta.localidadRecogida || "Punto de recogida");
+        const ganancia = Number(oferta.gananciaRepartidor || 0);
+        const distancia = Number(oferta.distanciaKm || 0);
+        const tiendas = Math.max(1, Number(oferta.cantidadTiendas || 1));
+        const productos = Math.max(0, Number(oferta.cantidadProductosTotal || 0));
+
+        card.innerHTML = `
+            <div class="dashboard-card-title">
+                <strong>Pedido ${folio}</strong>
+                <span class="badge badge-warning">Lista de espera</span>
+            </div>
+            <div class="pedido-info">
+                <div class="pedido-info-item"><span>Recogida</span><strong>${recogida}</strong></div>
+                <div class="pedido-info-item"><span>Productos</span><strong>${productos}</strong></div>
+                <div class="pedido-info-item"><span>Tiendas</span><strong>${tiendas}</strong></div>
+                <div class="pedido-info-item"><span>Distancia</span><strong>${distancia > 0 ? `${distancia.toFixed(1)} km` : "Por confirmar"}</strong></div>
+            </div>
+            <div class="pedido-total">
+                <span>Oferta enviada a tu solicitud emergente</span>
+                <strong class="text-success">${formatearDinero(ganancia)}</strong>
+            </div>
+        `;
+        container.appendChild(card);
+    });
+
+    const contador = document.getElementById("pedidosDisponiblesCount");
+    if (contador) {
+        const normales = Number(contador.dataset.pedidosNormales || contador.textContent || 0);
+        contador.textContent = String(normales + ofertasListaEsperaDashboard.length);
+    }
+}
+
+// =========================================================
 // RENDERIZAR PEDIDOS DISPONIBLES
 // =========================================================
 
@@ -2940,10 +3027,10 @@ function renderizarPedidosDisponibles(
         );
 
     if (contador) {
-
-        contador.textContent =
-            pedidos.length;
-
+        contador.dataset.pedidosNormales = String(pedidos.length);
+        contador.textContent = String(
+            pedidos.length + ofertasListaEsperaDashboard.length
+        );
     }
 
 
@@ -3046,6 +3133,7 @@ function renderizarPedidosDisponibles(
         `;
 
         tarjetasListaEspera.forEach(tarjeta => container.appendChild(tarjeta));
+        renderizarOfertasListaEsperaDashboard();
         return;
     }
 
@@ -3192,6 +3280,7 @@ function renderizarPedidosDisponibles(
 
     // Reinsertar las oportunidades después de los pedidos normales.
     tarjetasListaEspera.forEach(tarjeta => container.appendChild(tarjeta));
+    renderizarOfertasListaEsperaDashboard();
 
 }
 
