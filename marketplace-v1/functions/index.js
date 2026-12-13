@@ -858,8 +858,19 @@ export const motiGoListaEsperaEstadoRepartidor = onDocumentWritten(
     const after = event.data?.after?.exists ? event.data.after.data() : null;
     if (!after || after.tipo !== 'repartidor') return;
 
-    if (after.estadoServicio === 'disponible' && after.verificado === true
-      && (before.estadoServicio !== 'disponible' || before.verificado !== true)) {
+    // Un repartidor solo está realmente disponible cuando está verificado,
+    // el servicio está disponible y no conserva un viaje activo.
+    // Al finalizar un viaje, estadoServicio puede seguir en "disponible";
+    // por eso también debemos detectar la transición viajeActivo -> null.
+    const estabaDisponible = before.tipo === 'repartidor'
+      && before.verificado === true
+      && before.estadoServicio === 'disponible'
+      && !before.viajeActivo;
+    const estaDisponible = after.verificado === true
+      && after.estadoServicio === 'disponible'
+      && !after.viajeActivo;
+
+    if (estaDisponible && !estabaDisponible) {
       await db.doc(`usuarios/${event.params.uid}`).set({
         listaEsperaDisponibleDesde: FieldValue.serverTimestamp()
       }, { merge: true });
@@ -867,7 +878,9 @@ export const motiGoListaEsperaEstadoRepartidor = onDocumentWritten(
       return;
     }
 
-    if ((after.estadoServicio !== 'disponible' || after.verificado !== true) && after.listaEsperaOfertaActiva) {
+    // Si el repartidor deja de estar realmente disponible durante una oferta,
+    // liberamos esa oferta para que la cola pueda continuar con otro candidato.
+    if ((!estaDisponible) && after.listaEsperaOfertaActiva) {
       await motiLiberarOfertaListaEspera(
         after.listaEsperaOfertaActiva,
         event.params.uid,
