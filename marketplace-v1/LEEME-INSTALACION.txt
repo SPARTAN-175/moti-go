@@ -68,16 +68,18 @@ El plazo mínimo de entrega se fija en un día después de la compra. El sistema
 No habilites ventas reales hasta decidir los importes de tarifa, comisión y pago a repartidores. La comisión de repartidores aún queda como política operativa por definir; el sistema no inventa ni liquida comisiones de repartidor automáticamente.
 
 6. MERCADO PAGO — PRUEBAS Y LÍMITES IMPORTANTES
-El backend NO guarda credenciales privadas en el navegador. Los vendedores deben vincular su propia cuenta Mercado Pago mediante OAuth; el token queda en marketplaceMPConnections, bloqueado a lecturas del cliente.
+El backend de Marketplace utiliza Checkout Pro mediante Orders API (POST /v1/orders), con marketplace_fee para la comisión de MOTI GO. El backend NO guarda credenciales privadas en el navegador. Los vendedores deben vincular su propia cuenta Mercado Pago mediante OAuth; el token queda en marketplaceMPConnections, bloqueado a lecturas del cliente.
 
 Para desplegar Cloud Functions:
-1) Instala Firebase CLI y Node.js 20.
+1) Instala Firebase CLI y Node.js 22 (coincide con functions/package.json).
 2) Si ya existe firebase.json en el repositorio, NO lo reemplaces. Combina su sección functions con marketplace-v1/firebase.json.marketplace.example. Si no existe, copia ese ejemplo como firebase.json en la raíz.
 3) En marketplace-v1/functions ejecuta npm install.
 4) Desde la raíz del repositorio, configura secretos:
    firebase functions:secrets:set MARKETPLACE_MP_CLIENT_ID
    firebase functions:secrets:set MARKETPLACE_MP_CLIENT_SECRET
-   Introduce las credenciales de la aplicación de Mercado Pago de PRUEBA cuando Firebase las solicite.
+   Introduce las credenciales privadas de la aplicación de Mercado Pago de PRUEBA cuando Firebase las solicite. Nunca uses el Access Token general del marketplace como token del vendedor: cada vendedor debe vincular su cuenta mediante OAuth.
+5) El webhook configurado debe recibir el evento Order (Mercado Pago). El backend consulta GET /v1/orders/{id} y valida external_reference e importe antes de confirmar el pedido.
+6) Esta entrega crea checkout para un solo vendedor por pedido. El carrito con varias tiendas sigue bloqueado deliberadamente: la compra secuencial por tienda requiere una etapa adicional de interfaz y control de pagos parciales. No actives esa modalidad todavía.
 5) Crea marketplace-v1/functions/.env.moti-go-c562c a partir de .env.example y configura:
    MARKETPLACE_BASE_URL=https://TU-USUARIO.github.io/TU-REPOSITORIO/marketplace-v1
    MARKETPLACE_OAUTH_REDIRECT_URI=https://us-central1-moti-go-c562c.cloudfunctions.net/marketplaceMpOAuthCallback

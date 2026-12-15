@@ -102,110 +102,48 @@ export const marketplaceCrearCheckout = onCall({region:REGION,secrets:[MP_CLIENT
   // Reservar existencia antes de crear la preferencia. Si MP falla, se libera la reserva.
   await db.runTransaction(async tx=>{const snaps=[];for(const item of normalized)snaps.push(await tx.get(db.doc(`marketplaceProductos/${item.productoId}`)));snaps.forEach((snap,i)=>{if(!snap.exists)throw new HttpsError('aborted',`El producto ${normalized[i].nombre} ya no existe. Actualiza el carrito.`);const p=snap.data();const available=Number(p.stock??p.existencia??0)-Number(p.reservado||0);if(p.activo!==true||available<normalized[i].cantidad)throw new HttpsError('aborted',`La existencia de ${normalized[i].nombre} cambió. Actualiza el carrito.`);});snaps.forEach((snap,i)=>tx.update(snap.ref,{reservado:FieldValue.increment(normalized[i].cantidad)}));});
   const backBase=`${base}/index.html?vista=pedidos&pedido=${encodeURIComponent(orderRef.id)}`;
-  const preference={items:[...normalized.map(i=>({id:i.productoId,title:i.nombre,quantity:i.cantidad,currency_id:'MXN',unit_price:i.precioSnapshot})),...(deliveryFee>0?[{id:'moti-delivery',title:'Servicio de entrega MOTI GO',quantity:1,currency_id:'MXN',unit_price:deliveryFee}]:[])],external_reference:orderRef.id,metadata:{pedidoId:orderRef.id,folio:orderFolio,marketplace:'MOTI_GO'},marketplace_fee:platformFee,back_urls:{success:`${backBase}&status=success`,failure:`${backBase}&status=failure`,pending:`${backBase}&status=pending`},auto_return:'approved',notification_url:`${webhookUrl}?pedidoId=${encodeURIComponent(orderRef.id)}`,statement_descriptor:'MOTI GO MARKETPLACE',expires:true,expiration_date_from:new Date().toISOString(),expiration_date_to:new Date(Date.now()+30*60*1000).toISOString()};
-  let mpPref;
+  // Checkout Pro mediante Orders API (ambiente de prueba hasta validar el reparto real).
+  // La orden se crea por vendedor: nunca se mezcla dinero de tiendas distintas.
+  const orderPayload={
+    type:'online',
+    total_amount:total.toFixed(2),
+    external_reference:orderRef.id,
+    processing_mode:'manual',
+    capture_mode:'automatic_async',
+    marketplace_fee:platformFee.toFixed(2),
+    expiration_time:'PT30M',
+    payer:request.auth.token.email?{email:String(request.auth.token.email)}:undefined,
+    items:[...normalized.map(i=>({title:i.nombre,quantity:i.cantidad,unit_price:i.precioSnapshot.toFixed(2)})),...(deliveryFee>0?[{title:'Servicio de entrega MOTI GO',quantity:1,unit_price:deliveryFee.toFixed(2)}]:[])],
+    config:{
+      redirect:{
+        success:`${backBase}&status=success`,
+        failure:`${backBase}&status=failure`,
+        pending:`${backBase}&status=pending`
+      }
+    }
+  };
+  let mpOrder;
   try {
-    console.info('MP_CHECKOUT_REQUEST', {
-      entornoConfigurado: testMode() ? 'pruebas' : 'produccion',
-      vendedorFirebaseUid: sellerId,
-      vendedorMercadoPagoId: connection.userIdMP || null,
-      conexionEntornoGuardado: connection.entornoMP || null,
-      tokenPresente: !!connection.accessToken,
-      publicKeyVendedorPresente: !!connection.publicKey,
-      cantidadItems: preference.items.length,
-      moneda: 'MXN',
-      subtotal,
-      total,
-      marketplaceFee: platformFee,
-      webhookConfigurado: !!webhookUrl
+    console.info('MP_ORDERS_CHECKOUT_REQUEST',{entorno:testMode()?'pruebas':'produccion',sellerId,vendedorMercadoPagoId:connection.userIdMP||null,total,marketplaceFee:platformFee,itemCount:orderPayload.items.length});
+    const response=await fetch('https://api.mercadopago.com/v1/orders',{
+      method:'POST',
+      headers:{Authorization:`Bearer ${connection.accessToken}`,'Content-Type':'application/json','X-Idempotency-Key':crypto.randomUUID()},
+      body:JSON.stringify(orderPayload)
     });
-
-    const response = await fetch('https://api.mercadopago.com/checkout/preferences', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${connection.accessToken}`,
-        'Content-Type': 'application/json',
-        'X-Idempotency-Key': crypto.randomUUID()
-      },
-      body: JSON.stringify(preference)
-    });
-
-    const responseText = await response.text();
-    try {
-      mpPref = responseText ? JSON.parse(responseText) : {};
-    } catch {
-      mpPref = { raw_response: responseText.slice(0, 1000) };
+    const responseText=await response.text();
+    try{mpOrder=responseText?JSON.parse(responseText):{};}catch{mpOrder={raw_response:responseText.slice(0,1000)};}
+    if(!response.ok||!mpOrder.checkout_url||!mpOrder.id){
+      const detail=mpDiagnosticError(mpOrder);
+      throw new Error(`Mercado Pago Orders HTTP ${response.status}: ${detail.message||detail.error||'No devolvió checkout_url e id.'}`);
     }
-
-    const requestId = response.headers.get('x-request-id')
-      || response.headers.get('x-correlation-id')
-      || null;
-
-    console.info('MP_CHECKOUT_RESPONSE', {
-      httpStatus: response.status,
-      ok: response.ok,
-      requestId,
-      preferenceId: mpPref.id || null,
-      initPointPresent: !!mpPref.init_point,
-      sandboxInitPointPresent: !!mpPref.sandbox_init_point,
-      responseError: mpDiagnosticError(mpPref)
-    });
-
-    if (!response.ok) {
-      const mpError = mpDiagnosticError(mpPref);
-      const causeText = mpError.causes
-        .map(c => [c.code, c.description].filter(Boolean).join(': '))
-        .filter(Boolean)
-        .join(' | ');
-      const detail = [
-        `HTTP ${response.status}`,
-        mpError.error,
-        mpError.message,
-        causeText,
-        requestId ? `request-id ${requestId}` : null
-      ].filter(Boolean).join(' — ');
-      throw new Error(detail || 'Mercado Pago rechazó la preferencia sin devolver detalles.');
-    }
-
-    if (testMode() && !mpPref.sandbox_init_point) {
-      const keys = Object.keys(mpPref || {}).filter(k =>
-        !/token|secret|authorization|payer|email/i.test(k)
-      );
-      throw new Error(
-        `La API respondió HTTP ${response.status}, pero no devolvió sandbox_init_point. ` +
-        `Campos recibidos: ${keys.join(', ') || 'ninguno'}. ` +
-        `Vendedor MP: ${connection.userIdMP || 'no informado'}. ` +
-        `Conexión guardada como: ${connection.entornoMP || 'sin dato'}. ` +
-        (requestId ? `request-id ${requestId}.` : '')
-      );
-    }
-  } catch (err) {
-    console.error('MP_CHECKOUT_FAILURE', {
-      message: String(err?.message || err),
-      vendedorFirebaseUid: sellerId,
-      vendedorMercadoPagoId: connection.userIdMP || null,
-      entornoConfigurado: testMode() ? 'pruebas' : 'produccion'
-    });
-    await db.runTransaction(async tx => {
-      const refs = normalized.map(item => ({
-        item,
-        ref: db.doc(`marketplaceProductos/${item.productoId}`)
-      }));
-      const snaps = [];
-      for (const row of refs) snaps.push(await tx.get(row.ref));
-      snaps.forEach((snap, i) => {
-        if (snap.exists) tx.update(snap.ref, {
-          reservado: Math.max(0, Number(snap.data().reservado || 0) - refs[i].item.cantidad)
-        });
-      });
-    });
-    throw new HttpsError(
-      'failed-precondition',
-      `Mercado Pago no pudo crear el checkout: ${err.message}`
-    );
+    console.info('MP_ORDERS_CHECKOUT_RESPONSE',{httpStatus:response.status,orderId:mpOrder.id,checkoutUrlPresent:!!mpOrder.checkout_url,status:mpOrder.status||null});
+  } catch(err) {
+    console.error('MP_ORDERS_CHECKOUT_FAILURE',{message:String(err?.message||err),sellerId,entorno:testMode()?'pruebas':'produccion'});
+    await db.runTransaction(async tx=>{const refs=normalized.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)}));const snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(snap.ref,{reservado:Math.max(0,Number(snap.data().reservado||0)-refs[i].item.cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});
+    throw new HttpsError('failed-precondition',`Mercado Pago no pudo crear la orden: ${err.message}`);
   }
-  const order={folio:orderFolio,clienteId:uid,clienteEmail:request.auth.token.email||'',nombreRecibe:String(input.nombreRecibe).trim(),telefono:String(input.telefono).trim(),direccion:input.modoEntrega==='domicilio'?String(input.direccion||'').trim():'ALMACEN CENTRAL MOTI GO',referencias:String(input.referencias||'').trim(),zona:input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),codigoPostal:input.modoEntrega==='domicilio'?String(input.codigoPostal||'').trim():'',municipio:input.modoEntrega==='almacen'?'Ostuacán':(matchedCoverage?.municipio||String(input.municipio||'Ostuacán').trim()),estadoMunicipio:'Chiapas',modoEntrega:input.modoEntrega,notas:String(input.notas||'').trim(),destinoLat:Number.isFinite(Number(input.destinoLat))&&input.destinoLat!==null?Number(input.destinoLat):null,destinoLng:Number.isFinite(Number(input.destinoLng))&&input.destinoLng!==null?Number(input.destinoLng):null,items:normalized,productoIds:normalized.map(i=>i.productoId),vendedorIds:sellers,subtotal,costoEntrega:deliveryFee,comisionMarketplace:commission,total,pagoEstado:'pendiente',reservaActiva:true,metodoPago:'mercado_pago',mpPreferenceId:mpPref.id,mpInitPoint:mpPref.init_point,mpSandboxInitPoint:mpPref.sandbox_init_point||null,estado:'pendiente_pago',codigoEntrega:code,fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),fechaPreferida:String(input.fechaPreferida||''),creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp(),versionModelo:1};
-  try{await orderRef.set(order);}catch(saveError){await db.runTransaction(async tx=>{const refs=normalized.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)}));const snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(snap.ref,{reservado:Math.max(0,Number(snap.data().reservado||0)-refs[i].item.cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});throw new HttpsError('internal','No se pudo registrar el pedido. La reserva de inventario fue revertida; intenta nuevamente.');}return {pedidoId:orderRef.id,folio:orderFolio,checkoutUrl:testMode()?mpPref.sandbox_init_point:mpPref.init_point,fechaEstimadaDesde:win.desde.toISOString(),fechaEstimadaHasta:win.hasta.toISOString()};
+  const order={folio:orderFolio,clienteId:uid,clienteEmail:request.auth.token.email||'',nombreRecibe:String(input.nombreRecibe).trim(),telefono:String(input.telefono).trim(),direccion:input.modoEntrega==='domicilio'?String(input.direccion||'').trim():'ALMACEN CENTRAL MOTI GO',referencias:String(input.referencias||'').trim(),zona:input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),codigoPostal:input.modoEntrega==='domicilio'?String(input.codigoPostal||'').trim():'',municipio:input.modoEntrega==='almacen'?'Ostuacán':(matchedCoverage?.municipio||String(input.municipio||'Ostuacán').trim()),estadoMunicipio:'Chiapas',modoEntrega:input.modoEntrega,notas:String(input.notas||'').trim(),destinoLat:Number.isFinite(Number(input.destinoLat))&&input.destinoLat!==null?Number(input.destinoLat):null,destinoLng:Number.isFinite(Number(input.destinoLng))&&input.destinoLng!==null?Number(input.destinoLng):null,items:normalized,productoIds:normalized.map(i=>i.productoId),vendedorIds:sellers,subtotal,costoEntrega:deliveryFee,comisionMarketplace:commission,total,pagoEstado:'pendiente',reservaActiva:true,metodoPago:'mercado_pago',mpOrderId:mpOrder.id,mpCheckoutUrl:mpOrder.checkout_url,mpOrderStatus:mpOrder.status||'created',estado:'pendiente_pago',codigoEntrega:code,fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),fechaPreferida:String(input.fechaPreferida||''),creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp(),versionModelo:1};
+  try{await orderRef.set(order);}catch(saveError){await db.runTransaction(async tx=>{const refs=normalized.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)}));const snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(snap.ref,{reservado:Math.max(0,Number(snap.data().reservado||0)-refs[i].item.cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});throw new HttpsError('internal','No se pudo registrar el pedido. La reserva de inventario fue revertida; intenta nuevamente.');}return {pedidoId:orderRef.id,folio:orderFolio,checkoutUrl:mpOrder.checkout_url,fechaEstimadaDesde:win.desde.toISOString(),fechaEstimadaHasta:win.hasta.toISOString()};
 });
 
 // Libera reservas de checkouts abandonados. Si un pago llega tarde, el webhook lo marca para revisión/reembolso.
@@ -243,23 +181,18 @@ export const marketplaceMpWebhook = onRequest(
         req.body?.metadata?.pedidoId ||
         ''
       );
-      const paymentId = String(
-        req.body?.data?.id ||
-        req.query['data.id'] ||
-        req.query.id ||
-        ''
-      );
+      const orderId = String(req.body?.data?.id || req.query['data.id'] || req.query.id || '');
 
       console.info('Marketplace webhook recibido', {
         pedidoId: pedidoId || null,
-        paymentId: paymentId || null,
+        orderId: orderId || null,
         tipo: String(req.query.type || req.query.topic || req.body?.type || '')
       });
 
-      if (!pedidoId || !paymentId) {
-        console.warn('Webhook sin pedidoId o paymentId; no hay operación asociable.', {
+      if (!pedidoId || !orderId) {
+        console.warn('Webhook sin pedidoId u orderId; no hay operación asociable.', {
           pedidoId: pedidoId || null,
-          paymentId: paymentId || null
+          orderId: orderId || null
         });
         res.status(200).send('ignored');
         return;
@@ -268,7 +201,7 @@ export const marketplaceMpWebhook = onRequest(
       const orderRef = db.doc(`marketplacePedidos/${pedidoId}`);
       const orderSnap = await orderRef.get();
       if (!orderSnap.exists) {
-        console.warn('Webhook refiere a un pedido inexistente', { pedidoId, paymentId });
+        console.warn('Webhook refiere a un pedido inexistente', { pedidoId, orderId });
         res.status(200).send('order-not-found');
         return;
       }
@@ -279,31 +212,32 @@ export const marketplaceMpWebhook = onRequest(
 
       const connection = await sellerToken(sellerId);
       const response = await fetch(
-        `https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`,
+        `https://api.mercadopago.com/v1/orders/${encodeURIComponent(orderId)}`,
         { headers: { Authorization: `Bearer ${connection.accessToken}` } }
       );
-      const payment = await response.json().catch(() => ({}));
+      const mpOrder = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(mpOrder.message || mpOrder.error || `Mercado Pago HTTP ${response.status}`);
+      const paymentTx = mpOrder.transactions?.payments?.[0] || {};
+      const statusMap = {processed:'approved', processing:'in_process', action_required:'authorized', cancelled:'cancelled', failed:'rejected'};
+      const status = String(paymentTx.status || statusMap[String(mpOrder.status || '').toLowerCase()] || mpOrder.status || '').toLowerCase();
+      const paymentId = String(paymentTx.id || orderId);
+      const paidAmount = Number(mpOrder.total_paid_amount || paymentTx.paid_amount || paymentTx.amount || mpOrder.total_amount || 0);
+      const externalReference = String(mpOrder.external_reference || '');
 
-      // Si Mercado Pago aún no permite consultar el pago, devolvemos 500 para que
-      // vuelva a notificar. No confirmamos ni liberamos con información incompleta.
-      if (!response.ok) {
-        throw new Error(payment.message || payment.error || `Mercado Pago HTTP ${response.status}`);
-      }
-
-      if (String(payment.external_reference || '') !== pedidoId ||
-          money(payment.transaction_amount) !== money(order.total)) {
+      // Se consulta la order directamente; el webhook nunca confirma por el contenido recibido.
+      if (externalReference !== pedidoId || money(Number(mpOrder.total_amount || 0)) !== money(order.total)) {
         console.error('Webhook rechazado por discrepancia de pedido/importe', {
           pedidoId,
           paymentId,
-          externalReferenceMatches: String(payment.external_reference || '') === pedidoId,
-          amountMatches: money(payment.transaction_amount) === money(order.total)
+          externalReferenceMatches: externalReference === pedidoId,
+          amountMatches: money(Number(mpOrder.total_amount || 0)) === money(order.total)
         });
         res.status(200).send('verification-mismatch');
         return;
       }
 
       const paymentRef = db.doc(`marketplacePagos/${paymentId}`);
-      const status = String(payment.status || '').toLowerCase();
+      
 
       await db.runTransaction(async tx => {
         const [paymentSnap, liveOrderSnap] = await Promise.all([
@@ -325,9 +259,9 @@ export const marketplaceMpWebhook = onRequest(
           pedidoId,
           paymentId,
           status,
-          amount: payment.transaction_amount,
-          moneda: payment.currency_id,
-          statusDetail: payment.status_detail || '',
+          amount: paidAmount,
+          moneda: mpOrder.currency || 'MXN',
+          statusDetail: mpOrder.status_detail || paymentTx.status_detail || '',
           actualizadoEn: FieldValue.serverTimestamp()
         };
 
@@ -388,7 +322,7 @@ export const marketplaceMpWebhook = onRequest(
             reservaActiva: false,
             mpPaymentId: paymentId,
             mpStatus: status,
-            mpStatusDetail: payment.status_detail || '',
+            mpStatusDetail: mpOrder.status_detail || paymentTx.status_detail || '',
             reservaConfirmadaEn: FieldValue.serverTimestamp(),
             pagadoEn: FieldValue.serverTimestamp(),
             actualizadoEn: FieldValue.serverTimestamp()
@@ -448,7 +382,7 @@ export const marketplaceMpWebhook = onRequest(
         tx.update(orderRef, {
           mpPaymentId: paymentId,
           mpStatus: status,
-          mpStatusDetail: payment.status_detail || '',
+          mpStatusDetail: mpOrder.status_detail || paymentTx.status_detail || '',
           ultimoEstadoMpEn: FieldValue.serverTimestamp(),
           actualizadoEn: FieldValue.serverTimestamp()
         });
