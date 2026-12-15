@@ -756,18 +756,21 @@ async function motiProcesarColaListaEspera() {
       }
       if (!dentroDelRadio.length) continue;
 
-      dentroDelRadio.sort((a, b) =>
-        // Dentro del radio elegido, respeta primero quién pasó antes a disponible.
-        // El puntaje del radar desempata sin sacar al repartidor de los criterios.
-        a.disponibleDesde - b.disponibleDesde
-        || motiPuntajeRadar(b.distancia, b.perfil.viajesHoy)
-          - motiPuntajeRadar(a.distancia, a.perfil.viajesHoy)
-        || a.distancia - b.distancia
-        || a.id.localeCompare(b.id)
-      );
+      // Reproduce el orden del motor normal: puntaje por distancia +
+      // rotación de viajesHoy. Los grupos son bloques de prioridad de 3;
+      // el dispatcher conserva la entrega UNO POR UNO, nunca simultánea.
+      dentroDelRadio.forEach(candidato => {
+        candidato.puntaje = motiPuntajeRadar(candidato.distancia, candidato.perfil.viajesHoy);
+      });
+      dentroDelRadio.sort((a, b) => b.puntaje - a.puntaje);
+      const gruposPrioridad = [];
+      for (let i = 0; i < dentroDelRadio.length; i += 3) {
+        gruposPrioridad.push(dentroDelRadio.slice(i, i + 3));
+      }
+      const secuenciaCandidatos = gruposPrioridad.flat();
 
       let asignado = false;
-      for (const candidato of dentroDelRadio) {
+      for (const candidato of secuenciaCandidatos) {
         const waitRef = waitDoc.ref;
         const driverRef = db.doc(`usuarios/${candidato.id}`);
         const resultado = await db.runTransaction(async tx => {
@@ -845,6 +848,92 @@ async function motiProcesarColaListaEspera() {
     }
   }
 }
+
+// Aceptación segura y única para pedidos normales y de lista de espera.
+// Se ejecuta en servidor para evitar que reglas de cliente bloqueen una
+// aceptación válida por diferencias en campos secundarios del pedido.
+export const motiGoAceptarPedido = onCall(
+  { region: REGION },
+  async request => {
+    const uid = requireAuth(request);
+    const pedidoId = String(request.data?.pedidoId || '').trim();
+    const esListaEspera = request.data?.esListaEspera === true;
+    if (!pedidoId) throw new HttpsError('invalid-argument', 'Falta el identificador del pedido.');
+
+    const pedidoRef = db.doc(`pedidos/${pedidoId}`);
+    const driverRef = db.doc(`usuarios/${uid}`);
+    const waitRef = db.doc(`listaEsperaMandaditos/${pedidoId}`);
+
+    return db.runTransaction(async tx => {
+      const [pedidoSnap, driverSnap, waitSnap] = await Promise.all([
+        tx.get(pedidoRef),
+        tx.get(driverRef),
+        esListaEspera ? tx.get(waitRef) : Promise.resolve(null)
+      ]);
+
+      if (!pedidoSnap.exists) throw new HttpsError('not-found', 'El pedido ya no existe.');
+      if (!driverSnap.exists) throw new HttpsError('permission-denied', 'No existe el perfil del repartidor.');
+
+      const pedido = pedidoSnap.data() || {};
+      const driver = driverSnap.data() || {};
+      if (driver.tipo !== 'repartidor' || driver.verificado !== true) {
+        throw new HttpsError('permission-denied', 'Solo un repartidor verificado puede aceptar pedidos.');
+      }
+      if (driver.estadoServicio !== 'disponible' || driver.viajeActivo) {
+        throw new HttpsError('failed-precondition', 'El repartidor ya no está disponible.');
+      }
+
+      if (esListaEspera) {
+        if (!waitSnap?.exists) throw new HttpsError('not-found', 'La oferta de lista de espera ya no existe.');
+        const oferta = waitSnap.data() || {};
+        const expira = oferta.ofertaExpiraEn?.toMillis?.() || 0;
+        if (oferta.estado !== 'ofertado' || oferta.repartidorId !== uid || !expira || expira <= Date.now()) {
+          throw new HttpsError('failed-precondition', 'La oferta ya venció o fue retirada.');
+        }
+        if (pedido.estado !== 'sin_repartidor' || pedido.repartidorId != null) {
+          throw new HttpsError('failed-precondition', 'El pedido ya no está disponible.');
+        }
+      } else if (pedido.estado !== 'solicitud_repartidor' || pedido.repartidorId !== uid) {
+        throw new HttpsError('failed-precondition', 'La solicitud ya venció o no está asignada a este repartidor.');
+      }
+
+      const esFundador = driver.esFundador === true;
+      const nombreRepartidor = String(driver.nombre || request.auth.token?.name || '').slice(0, 100);
+      const ahora = FieldValue.serverTimestamp();
+      tx.update(pedidoRef, {
+        estado: 'asignado',
+        repartidorId: uid,
+        repartidorNombre: nombreRepartidor,
+        esFundador,
+        repartidorEsFundador: esFundador,
+        fundadorId: esFundador ? uid : null,
+        fundadorNombre: esFundador ? nombreRepartidor : null,
+        fechaAsignacion: ahora,
+        actualizadoEn: ahora
+      });
+
+      if (esListaEspera) {
+        tx.update(waitRef, {
+          estado: 'asignado',
+          repartidorId: uid,
+          repartidorNombre: nombreRepartidor,
+          asignadoEn: ahora,
+          actualizadoEn: ahora
+        });
+      }
+
+      tx.update(driverRef, {
+        viajeActivo: { pedidoId, estado: 'asignado', iniciadoEn: ahora },
+        estadoServicio: 'ocupado',
+        listaEsperaOfertaActiva: FieldValue.delete(),
+        listaEsperaOfertaEn: FieldValue.delete(),
+        actualizadoEn: ahora
+      });
+
+      return { ok: true, pedidoId, repartidorId: uid, repartidorNombre: nombreRepartidor, esListaEspera };
+    });
+  }
+);
 
 export const motiGoListaEsperaNuevaSolicitud = onDocumentCreated(
   { document: 'listaEsperaMandaditos/{pedidoId}', region: REGION },
