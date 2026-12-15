@@ -200,23 +200,28 @@ async function iniciarSesion() {
             usuario.tipo === "repartidor"
         ) {
 
-            await updateDoc(
+            // No liberar al repartidor si conserva un viaje activo.
+            // MOTI GO recuperará el pedido desde Firebase al cargar el panel.
+            const viajeActivo = usuario.viajeActivo;
+            const pedidoActivoId =
+                typeof viajeActivo === "string"
+                    ? viajeActivo
+                    : viajeActivo?.pedidoId;
+            const tieneViajeActivo =
+                typeof pedidoActivoId === "string" &&
+                pedidoActivoId.trim() !== "";
 
-                doc(
-                    db,
-                    "usuarios",
-                    uid
-                ),
-
-                {
-
-                    estadoServicio:
-                        "disponible"
-
-                }
-
-            );
-
+            if (!tieneViajeActivo) {
+                await updateDoc(
+                    doc(db, "usuarios", uid),
+                    { estadoServicio: "disponible" }
+                );
+            } else {
+                console.log(
+                    "🔄 MOTI GO: conservando viaje activo al iniciar sesión:",
+                    pedidoActivoId
+                );
+            }
 
             window.location.href =
                 "dashboard-repartidor.html";
