@@ -76,74 +76,161 @@ function deliveryWindow(config,zone,municipality=''){const minDays=Math.max(1,Nu
 function requireHttpsUrl(url){try{const u=new URL(url);if(u.protocol!=='https:')throw new Error();return u.toString();}catch{throw new HttpsError('failed-precondition','Configura MARKETPLACE_BASE_URL con una URL HTTPS válida.');}}
 
 // Checkout seguro: los precios y existencias se leen de Firestore en el servidor. Nunca se acepta el total enviado por el navegador.
-export const marketplaceCrearCheckout = onCall({region:REGION,secrets:[MP_CLIENT_ID,MP_CLIENT_SECRET]}, async request => {
-  const uid=requireAuth(request);const input=request.data||{};const items=Array.isArray(input.items)?input.items:[];
+async function crearPedidoVendedorMarketplace({uid,email,input,group,sellerIndex,sessionId,deliveryFee,commissionPct,config,matchedCoverage,base,win,pedidoId=null}) {
+  const sellerId=group.sellerId;
+  const connection=await sellerToken(sellerId);
+  const subtotal=money(group.items.reduce((sum,item)=>sum+item.precioSnapshot*item.cantidad,0));
+  const commission=money(subtotal*commissionPct/100);
+  // El envío se cobra una sola vez, en el primer pedido de la sesión.
+  const shipping=sellerIndex===0?deliveryFee:0;
+  const platformFee=money(commission+shipping);
+  const total=money(subtotal+shipping);
+  if(total<=0||platformFee>=total)throw new HttpsError('failed-precondition','El importe o la comisión de una tienda no es válido.');
+  const orderRef=pedidoId?db.doc(`marketplacePedidos/${pedidoId}`):db.collection('marketplacePedidos').doc();
+  const orderFolio=folio();
+  const code=String(crypto.randomInt(1000,10000));
+  const backBase=`${base}/index.html?vista=pedidos&pedido=${encodeURIComponent(orderRef.id)}&sesion=${encodeURIComponent(sessionId)}`;
+  const orderPayload={
+    type:'online',total_amount:total.toFixed(2),external_reference:orderRef.id,
+    processing_mode:'manual',capture_mode:'automatic_async',marketplace_fee:platformFee.toFixed(2),
+    expiration_time:'PT30M',payer:email?{email:String(email)}:undefined,
+    items:[...group.items.map(i=>({title:i.nombre,quantity:i.cantidad,unit_price:i.precioSnapshot.toFixed(2)})),...(shipping>0?[{title:'Servicio de entrega MOTI GO',quantity:1,unit_price:shipping.toFixed(2)}]:[])],
+    config:{redirect:{success:`${backBase}&status=success`,failure:`${backBase}&status=failure`,pending:`${backBase}&status=pending`}}
+  };
+  const idem=crypto.createHash('sha256').update(`${sessionId}:${sellerIndex}:${sellerId}`).digest('hex');
+  const idempotencyKey=`${idem.slice(0,8)}-${idem.slice(8,12)}-4${idem.slice(13,16)}-a${idem.slice(17,20)}-${idem.slice(20,32)}`;
+  const response=await fetch('https://api.mercadopago.com/v1/orders',{method:'POST',headers:{Authorization:`Bearer ${connection.accessToken}`,'Content-Type':'application/json','X-Idempotency-Key':idempotencyKey},body:JSON.stringify(orderPayload)});
+  const textBody=await response.text();let mpOrder={};try{mpOrder=textBody?JSON.parse(textBody):{};}catch{mpOrder={};}
+  if(!response.ok||!mpOrder.id||!mpOrder.checkout_url){const d=mpDiagnosticError(mpOrder);throw new Error(`Mercado Pago no pudo crear el checkout de ${group.sellerName||'una tienda'}: ${d.message||d.error||`HTTP ${response.status}`}`);}
+  const order={
+    folio:orderFolio,checkoutSessionId:sessionId,checkoutSellerIndex:sellerIndex,clienteId:uid,clienteEmail:email||'',
+    nombreRecibe:String(input.nombreRecibe).trim(),telefono:String(input.telefono).trim(),
+    direccion:input.modoEntrega==='domicilio'?String(input.direccion||'').trim():'ALMACEN CENTRAL MOTI GO',
+    referencias:String(input.referencias||'').trim(),zona:input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),
+    codigoPostal:input.modoEntrega==='domicilio'?String(input.codigoPostal||'').trim():'',
+    municipio:input.modoEntrega==='almacen'?'Ostuacán':(matchedCoverage?.municipio||String(input.municipio||'Ostuacán').trim()),
+    estadoMunicipio:'Chiapas',modoEntrega:input.modoEntrega,notas:String(input.notas||'').trim(),
+    destinoLat:Number.isFinite(Number(input.destinoLat))&&input.destinoLat!==null?Number(input.destinoLat):null,
+    destinoLng:Number.isFinite(Number(input.destinoLng))&&input.destinoLng!==null?Number(input.destinoLng):null,
+    items:group.items,productoIds:group.items.map(i=>i.productoId),vendedorIds:[sellerId],vendedorId:sellerId,
+    vendedorNombre:group.sellerName,subtotal,costoEntrega:shipping,comisionMarketplace:commission,total,
+    pagoEstado:'pendiente',reservaActiva:true,metodoPago:'mercado_pago',mpOrderId:mpOrder.id,
+    mpCheckoutUrl:mpOrder.checkout_url,mpOrderStatus:mpOrder.status||'created',estado:'pendiente_pago',codigoEntrega:code,
+    fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),
+    fechaPreferida:String(input.fechaPreferida||''),creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp(),versionModelo:2
+  };
+  await orderRef.set(order);
+  return {pedidoId:orderRef.id,folio:orderFolio,checkoutUrl:mpOrder.checkout_url,total,sellerId,sellerName:group.sellerName,mpOrderId:mpOrder.id};
+}
+
+export const marketplaceCrearCheckout = onCall({region:REGION,secrets:[MP_CLIENT_ID,MP_CLIENT_SECRET]},async request=>{
+  const uid=requireAuth(request),input=request.data||{},items=Array.isArray(input.items)?input.items:[];
   if(!items.length||items.length>50)throw new HttpsError('invalid-argument','El carrito está vacío o contiene demasiados artículos.');
   if(!['domicilio','almacen'].includes(input.modoEntrega))throw new HttpsError('invalid-argument','Modalidad de entrega inválida.');
   if(!String(input.nombreRecibe||'').trim()||!String(input.telefono||'').trim()||!String(input.zona||'').trim())throw new HttpsError('invalid-argument','Faltan datos del comprador.');
   if(input.modoEntrega==='domicilio'&&!String(input.direccion||'').trim())throw new HttpsError('invalid-argument','Falta la dirección de entrega.');
-  const config=await getOperationConfig();
-  const base=requireHttpsUrl(baseUrl());
-  let matchedCoverage=null;if(input.modoEntrega==='domicilio'){const zoneName=String(input.zona||'').trim().toLowerCase();const postal=String(input.codigoPostal||'').trim();const municipality=String(input.municipio||'').trim().toLowerCase();const structured=Array.isArray(config.zonasCobertura)&&config.zonasCobertura.length?config.zonasCobertura.filter(z=>z.activa!==false):null;if(structured){matchedCoverage=structured.find(z=>String(z.localidad||z.nombre||'').trim().toLowerCase()===zoneName&&String(z.codigoPostal||'').trim()===postal&&(!municipality||String(z.municipio||'Ostuacán').trim().toLowerCase()===municipality));if(!matchedCoverage)throw new HttpsError('failed-precondition','El municipio, localidad y código postal no coinciden con una zona autorizada de MOTI GO.');}else{const allowed=(config.zonasPermitidas||[]).map(z=>String(z).trim().toLowerCase());if(!allowed.length||!allowed.includes(zoneName))throw new HttpsError('failed-precondition','La zona de entrega no está habilitada por MOTI GO. Contacta al administrador antes de comprar.');}}
-  if(!process.env.MARKETPLACE_MP_WEBHOOK_URL)throw new HttpsError('failed-precondition','Falta configurar MARKETPLACE_MP_WEBHOOK_URL para verificar pagos de forma segura.');const webhookUrl=requireHttpsUrl(process.env.MARKETPLACE_MP_WEBHOOK_URL);
-  const grouped=new Map();const normalized=[];const seen=new Set();
-  for(const row of items){const id=String(row.productoId||'');const qty=Number(row.cantidad);if(!id||!Number.isInteger(qty)||qty<1||qty>100)throw new HttpsError('invalid-argument','Cantidad o producto inválido.');if(seen.has(id))throw new HttpsError('invalid-argument','El carrito contiene un producto duplicado.');seen.add(id);const pSnap=await db.doc(`marketplaceProductos/${id}`).get();if(!pSnap.exists)throw new HttpsError('not-found','Uno de los productos ya no existe.');const p=pSnap.data();if(p.activo!==true)throw new HttpsError('failed-precondition',`El producto ${p.nombre} ya no está disponible.`);const stock=Number(p.stock??p.existencia??0)-Number(p.reservado||0);if(stock<qty)throw new HttpsError('failed-precondition',`No hay existencia suficiente de ${p.nombre}.`);const sellerId=p.vendedorId||p.propietarioId;if(!sellerId||sellerId===uid)throw new HttpsError('failed-precondition','No puedes comprar tu propio producto.');const item={productoId:id,nombre:String(p.nombre),categoria:String(p.categoria||'otros'),precioSnapshot:money(p.precio),cantidad:qty,imagenes:Array.isArray(p.imagenes)?p.imagenes.slice(0,8):[p.imagenUrl].filter(Boolean),vendedorId:sellerId,vendedorNombre:String(p.vendedorNombre||p.tiendaNombre||'Vendedor local')};normalized.push(item);if(!grouped.has(sellerId))grouped.set(sellerId,[]);grouped.get(sellerId).push(item);}
-  if(grouped.size>1&&!split1NEnabled())throw new HttpsError('failed-precondition','El carrito tiene varias tiendas. El pago único multitienda requiere que Mercado Pago habilite Split 1:N para MOTI GO. No se cobrará ni se creará un pedido pagado hasta habilitar esa modalidad.');
-  const sellers=[...grouped.keys()];const sellerProfiles=await Promise.all(sellers.map(id=>db.doc(`marketplacePerfiles/${id}`).get()));for(const sp of sellerProfiles)if(!sp.exists||sp.data()?.activo!==true)throw new HttpsError('failed-precondition','Un vendedor no está activo en Marketplace.');
-  // La implementación de Split 1:N requiere habilitación comercial y el adaptador autorizado de MP. No se sustituye por un cobro a una sola cuenta.
-  if(grouped.size>1)throw new HttpsError('failed-precondition','Split 1:N está marcado como habilitado, pero falta completar y certificar el adaptador 1:N con las especificaciones entregadas por Mercado Pago. No se creó el pedido ni se cobró.');
-  const sellerId=sellers[0];const connection=await sellerToken(sellerId);const subtotal=money(normalized.reduce((s,i)=>s+i.precioSnapshot*i.cantidad,0));
+  const config=await getOperationConfig(),base=requireHttpsUrl(baseUrl());let matchedCoverage=null;
+  if(input.modoEntrega==='domicilio'){
+    const zoneName=String(input.zona||'').trim().toLowerCase(),postal=String(input.codigoPostal||'').trim(),municipality=String(input.municipio||'').trim().toLowerCase();
+    const structured=Array.isArray(config.zonasCobertura)&&config.zonasCobertura.length?config.zonasCobertura.filter(z=>z.activa!==false):null;
+    if(structured){matchedCoverage=structured.find(z=>String(z.localidad||z.nombre||'').trim().toLowerCase()===zoneName&&String(z.codigoPostal||'').trim()===postal&&(!municipality||String(z.municipio||'Ostuacán').trim().toLowerCase()===municipality));if(!matchedCoverage)throw new HttpsError('failed-precondition','El municipio, localidad y código postal no coinciden con una zona autorizada.');}
+    else{const allowed=(config.zonasPermitidas||[]).map(z=>String(z).trim().toLowerCase());if(!allowed.length||!allowed.includes(zoneName))throw new HttpsError('failed-precondition','La zona de entrega no está habilitada.');}
+  }
+  const grouped=new Map(),normalized=[],seen=new Set();
+  for(const row of items){
+    const id=String(row.productoId||''),qty=Number(row.cantidad);
+    if(!id||!Number.isInteger(qty)||qty<1||qty>100||seen.has(id))throw new HttpsError('invalid-argument','Producto o cantidad inválida; no repitas productos.');seen.add(id);
+    const snap=await db.doc(`marketplaceProductos/${id}`).get();if(!snap.exists)throw new HttpsError('not-found','Uno de los productos ya no existe.');
+    const p=snap.data(),sellerId=p.vendedorId||p.propietarioId;
+    if(p.activo!==true)throw new HttpsError('failed-precondition',`El producto ${p.nombre} ya no está disponible.`);
+    if(Number(p.stock??p.existencia??0)-Number(p.reservado||0)<qty)throw new HttpsError('failed-precondition',`No hay existencia suficiente de ${p.nombre}.`);
+    if(!sellerId||sellerId===uid)throw new HttpsError('failed-precondition','No puedes comprar tu propio producto.');
+    const item={productoId:id,nombre:String(p.nombre),categoria:String(p.categoria||'otros'),precioSnapshot:money(p.precio),cantidad:qty,imagenes:Array.isArray(p.imagenes)?p.imagenes.slice(0,8):[p.imagenUrl].filter(Boolean),vendedorId:sellerId,vendedorNombre:String(p.vendedorNombre||p.tiendaNombre||'Vendedor local')};
+    normalized.push(item);if(!grouped.has(sellerId))grouped.set(sellerId,[]);grouped.get(sellerId).push(item);
+  }
+  const sellers=[...grouped.keys()];
+  const profiles=await Promise.all(sellers.map(id=>db.doc(`marketplacePerfiles/${id}`).get()));
+  const groups=sellers.map((sellerId,i)=>{const profile=profiles[i].data()||{};if(!profiles[i].exists||profile.activo!==true)throw new HttpsError('failed-precondition','Una tienda no está activa en Marketplace.');return {sellerId,sellerName:String(profile.tiendaNombre||profile.nombre||grouped.get(sellerId)[0].vendedorNombre),items:grouped.get(sellerId)};});
+  // Verificar todas las cuentas antes de reservar o crear pedidos.
+  for(const g of groups)await sellerToken(g.sellerId);
   const feeByZone=config.tarifasPorZona&&typeof config.tarifasPorZona==='object'?Number(config.tarifasPorZona[`${String(input.municipio||matchedCoverage?.municipio||'').trim()}::${String(input.zona).trim()}`]??config.tarifasPorZona[String(input.zona).trim()]):NaN;
   const deliveryFee=input.modoEntrega==='almacen'?0:(Number.isFinite(feeByZone)?feeByZone:Number(config.tarifaEntregaBase));
-  if(input.modoEntrega==='domicilio'&&(!Number.isFinite(deliveryFee)||deliveryFee<0))throw new HttpsError('failed-precondition','No hay una tarifa de entrega configurada para esa zona.');
-  const commissionPct=Number(config.comisionMarketplacePct);if(!Number.isFinite(commissionPct)||commissionPct<0||commissionPct>50)throw new HttpsError('failed-precondition','Configura una comisión de Marketplace válida (0–50%).');
-  const commission=money(subtotal*commissionPct/100);const platformFee=money(commission+deliveryFee);const total=money(subtotal+deliveryFee);if(platformFee>=total)throw new HttpsError('failed-precondition','La comisión y el costo de entrega no pueden ser iguales o mayores al total de productos. Revisa las tarifas.');if(total<=0)throw new HttpsError('failed-precondition','El total del pedido no es válido.');
-  const effectiveZone=input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim();const effectiveMunicipality=input.modoEntrega==='almacen'?'':String(matchedCoverage?.municipio||input.municipio||'').trim();const win=deliveryWindow(config,effectiveZone,effectiveMunicipality);if(input.fechaPreferida){const preferred=new Date(`${input.fechaPreferida}T12:00:00`);if(Number.isNaN(preferred.getTime())||preferred<win.desde||preferred>win.hasta)throw new HttpsError('invalid-argument',`La fecha preferida debe estar entre ${win.desde.toLocaleDateString('es-MX')} y ${win.hasta.toLocaleDateString('es-MX')}.`);}const orderRef=db.collection('marketplacePedidos').doc();const orderFolio=folio();const code=String(crypto.randomInt(1000,10000));
-  // Reservar existencia antes de crear la preferencia. Si MP falla, se libera la reserva.
-  await db.runTransaction(async tx=>{const snaps=[];for(const item of normalized)snaps.push(await tx.get(db.doc(`marketplaceProductos/${item.productoId}`)));snaps.forEach((snap,i)=>{if(!snap.exists)throw new HttpsError('aborted',`El producto ${normalized[i].nombre} ya no existe. Actualiza el carrito.`);const p=snap.data();const available=Number(p.stock??p.existencia??0)-Number(p.reservado||0);if(p.activo!==true||available<normalized[i].cantidad)throw new HttpsError('aborted',`La existencia de ${normalized[i].nombre} cambió. Actualiza el carrito.`);});snaps.forEach((snap,i)=>tx.update(snap.ref,{reservado:FieldValue.increment(normalized[i].cantidad)}));});
-  const backBase=`${base}/index.html?vista=pedidos&pedido=${encodeURIComponent(orderRef.id)}`;
-  // Checkout Pro mediante Orders API (ambiente de prueba hasta validar el reparto real).
-  // La orden se crea por vendedor: nunca se mezcla dinero de tiendas distintas.
-  const orderPayload={
-    type:'online',
-    total_amount:total.toFixed(2),
-    external_reference:orderRef.id,
-    processing_mode:'manual',
-    capture_mode:'automatic_async',
-    marketplace_fee:platformFee.toFixed(2),
-    expiration_time:'PT30M',
-    payer:request.auth.token.email?{email:String(request.auth.token.email)}:undefined,
-    items:[...normalized.map(i=>({title:i.nombre,quantity:i.cantidad,unit_price:i.precioSnapshot.toFixed(2)})),...(deliveryFee>0?[{title:'Servicio de entrega MOTI GO',quantity:1,unit_price:deliveryFee.toFixed(2)}]:[])],
-    config:{
-      redirect:{
-        success:`${backBase}&status=success`,
-        failure:`${backBase}&status=failure`,
-        pending:`${backBase}&status=pending`
-      }
-    }
-  };
-  let mpOrder;
-  try {
-    console.info('MP_ORDERS_CHECKOUT_REQUEST',{entorno:testMode()?'pruebas':'produccion',sellerId,vendedorMercadoPagoId:connection.userIdMP||null,total,marketplaceFee:platformFee,itemCount:orderPayload.items.length});
-    const response=await fetch('https://api.mercadopago.com/v1/orders',{
-      method:'POST',
-      headers:{Authorization:`Bearer ${connection.accessToken}`,'Content-Type':'application/json','X-Idempotency-Key':crypto.randomUUID()},
-      body:JSON.stringify(orderPayload)
-    });
-    const responseText=await response.text();
-    try{mpOrder=responseText?JSON.parse(responseText):{};}catch{mpOrder={raw_response:responseText.slice(0,1000)};}
-    if(!response.ok||!mpOrder.checkout_url||!mpOrder.id){
-      const detail=mpDiagnosticError(mpOrder);
-      throw new Error(`Mercado Pago Orders HTTP ${response.status}: ${detail.message||detail.error||'No devolvió checkout_url e id.'}`);
-    }
-    console.info('MP_ORDERS_CHECKOUT_RESPONSE',{httpStatus:response.status,orderId:mpOrder.id,checkoutUrlPresent:!!mpOrder.checkout_url,status:mpOrder.status||null});
-  } catch(err) {
-    console.error('MP_ORDERS_CHECKOUT_FAILURE',{message:String(err?.message||err),sellerId,entorno:testMode()?'pruebas':'produccion'});
-    await db.runTransaction(async tx=>{const refs=normalized.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)}));const snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(snap.ref,{reservado:Math.max(0,Number(snap.data().reservado||0)-refs[i].item.cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});
-    throw new HttpsError('failed-precondition',`Mercado Pago no pudo crear la orden: ${err.message}`);
+  if(input.modoEntrega==='domicilio'&&(!Number.isFinite(deliveryFee)||deliveryFee<0))throw new HttpsError('failed-precondition','No hay tarifa de entrega configurada para esa zona.');
+  const commissionPct=Number(config.comisionMarketplacePct);if(!Number.isFinite(commissionPct)||commissionPct<0||commissionPct>50)throw new HttpsError('failed-precondition','Configura una comisión válida (0–50%).');
+  const effectiveZone=input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),effectiveMunicipality=input.modoEntrega==='almacen'?'':String(matchedCoverage?.municipio||input.municipio||'').trim();
+  const win=deliveryWindow(config,effectiveZone,effectiveMunicipality);
+  if(input.fechaPreferida){const preferred=new Date(`${input.fechaPreferida}T12:00:00`);if(Number.isNaN(preferred.getTime())||preferred<win.desde||preferred>win.hasta)throw new HttpsError('invalid-argument','La fecha preferida está fuera del periodo permitido.');}
+  const sessionRef=db.collection('marketplaceCheckoutSessions').doc(),sessionId=sessionRef.id;
+  // Reservar todos los artículos juntos para evitar sobreventa entre cobros consecutivos.
+  await db.runTransaction(async tx=>{const refs=normalized.map(i=>db.doc(`marketplaceProductos/${i.productoId}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));snaps.forEach((snap,i)=>{if(!snap.exists||snap.data().activo!==true||Number(snap.data().stock??snap.data().existencia??0)-Number(snap.data().reservado||0)<normalized[i].cantidad)throw new HttpsError('aborted',`La existencia de ${normalized[i].nombre} cambió. Actualiza el carrito.`);});snaps.forEach((snap,i)=>tx.update(refs[i],{reservado:FieldValue.increment(normalized[i].cantidad)}));});
+  const {items:ignoredItems,...safeInput}=input;
+  const session={clienteId:uid,estado:'en_pago',groups, input:safeInput,deliveryFee,commissionPct,matchedCoverage:matchedCoverage?{municipio:matchedCoverage.municipio}:null,fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),currentIndex:0,pedidoIds:[],creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp(),expiraEn:Timestamp.fromMillis(Date.now()+30*60*1000)};
+  try{
+    await sessionRef.set(session);
+    const first=await crearPedidoVendedorMarketplace({uid,email:request.auth.token.email,input,group:groups[0],sellerIndex:0,sessionId,deliveryFee,commissionPct,config,matchedCoverage,base,win});
+    await sessionRef.update({pedidoIds:[first.pedidoId],primerPedidoId:first.pedidoId,actualizadoEn:FieldValue.serverTimestamp()});
+    return {...first,sessionId,totalTiendas:groups.length,tiendaActual:1,tiendas:groups.length,fechaEstimadaDesde:win.desde.toISOString(),fechaEstimadaHasta:win.hasta.toISOString()};
+  }catch(err){
+    await db.runTransaction(async tx=>{const refs=normalized.map(i=>db.doc(`marketplaceProductos/${i.productoId}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(refs[i],{reservado:Math.max(0,Number(snap.data().reservado||0)-normalized[i].cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});
+    await sessionRef.set({estado:'fallido',error:String(err?.message||err),actualizadoEn:FieldValue.serverTimestamp()},{merge:true});
+    throw new HttpsError('failed-precondition',`No se pudo iniciar el pago: ${err.message||'error inesperado'}`);
   }
-  const order={folio:orderFolio,clienteId:uid,clienteEmail:request.auth.token.email||'',nombreRecibe:String(input.nombreRecibe).trim(),telefono:String(input.telefono).trim(),direccion:input.modoEntrega==='domicilio'?String(input.direccion||'').trim():'ALMACEN CENTRAL MOTI GO',referencias:String(input.referencias||'').trim(),zona:input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),codigoPostal:input.modoEntrega==='domicilio'?String(input.codigoPostal||'').trim():'',municipio:input.modoEntrega==='almacen'?'Ostuacán':(matchedCoverage?.municipio||String(input.municipio||'Ostuacán').trim()),estadoMunicipio:'Chiapas',modoEntrega:input.modoEntrega,notas:String(input.notas||'').trim(),destinoLat:Number.isFinite(Number(input.destinoLat))&&input.destinoLat!==null?Number(input.destinoLat):null,destinoLng:Number.isFinite(Number(input.destinoLng))&&input.destinoLng!==null?Number(input.destinoLng):null,items:normalized,productoIds:normalized.map(i=>i.productoId),vendedorIds:sellers,subtotal,costoEntrega:deliveryFee,comisionMarketplace:commission,total,pagoEstado:'pendiente',reservaActiva:true,metodoPago:'mercado_pago',mpOrderId:mpOrder.id,mpCheckoutUrl:mpOrder.checkout_url,mpOrderStatus:mpOrder.status||'created',estado:'pendiente_pago',codigoEntrega:code,fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),fechaPreferida:String(input.fechaPreferida||''),creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp(),versionModelo:1};
-  try{await orderRef.set(order);}catch(saveError){await db.runTransaction(async tx=>{const refs=normalized.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)}));const snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));snaps.forEach((snap,i)=>{if(snap.exists)tx.update(snap.ref,{reservado:Math.max(0,Number(snap.data().reservado||0)-refs[i].item.cantidad),actualizadoEn:FieldValue.serverTimestamp()});});});throw new HttpsError('internal','No se pudo registrar el pedido. La reserva de inventario fue revertida; intenta nuevamente.');}return {pedidoId:orderRef.id,folio:orderFolio,checkoutUrl:mpOrder.checkout_url,fechaEstimadaDesde:win.desde.toISOString(),fechaEstimadaHasta:win.hasta.toISOString()};
+});
+
+// Devuelve el checkout de la siguiente tienda solo después de confirmar en Firestore
+// que el pedido anterior quedó aprobado por webhook/consulta server-to-server.
+export const marketplaceContinuarCheckout = onCall({region:REGION,secrets:[MP_CLIENT_ID,MP_CLIENT_SECRET]},async request=>{
+  const uid=requireAuth(request),sessionId=String(request.data?.sessionId||'');if(!sessionId)throw new HttpsError('invalid-argument','Falta la sesión de compra.');
+  const sessionRef=db.doc(`marketplaceCheckoutSessions/${sessionId}`),snap=await sessionRef.get();if(!snap.exists||snap.data().clienteId!==uid)throw new HttpsError('not-found','No se encontró la sesión de compra.');
+  const session=snap.data();let ids=[...(session.pedidoIds||[])];if(!ids.length)throw new HttpsError('failed-precondition','La sesión todavía no tiene un pedido registrado.');
+  const lastRef=db.doc(`marketplacePedidos/${ids[ids.length-1]}`),lastSnap=await lastRef.get();if(!lastSnap.exists)throw new HttpsError('not-found','No se encontró el pedido anterior.');
+  if(lastSnap.data().pagoEstado!=='aprobado')return {completed:false,waiting:true,message:'El pago anterior todavía no está confirmado. No se iniciará otro cobro.'};
+  const nextIndex=ids.length;if(nextIndex>=session.groups.length){await sessionRef.update({estado:'completada',actualizadoEn:FieldValue.serverTimestamp()});return {completed:true,totalTiendas:session.groups.length};}
+  // Bloqueo transaccional para evitar dos checkouts simultáneos al reintentar.
+  const lockRef=db.doc(`marketplaceCheckoutLocks/${sessionId}`);const lock=await db.runTransaction(async tx=>{const l=await tx.get(lockRef);if(l.exists&&l.data().index===nextIndex){if(l.data().pedidoId)return l.data();const created=l.data().creadoEn?.toDate?.().getTime?.()||0;if(l.data().estado==='creando'&&Date.now()-created<120000)return {busy:true};}tx.set(lockRef,{index:nextIndex,estado:'creando',creadoEn:FieldValue.serverTimestamp(),pedidoId:null},{merge:true});return {started:true};});
+  if(lock?.pedidoId){const p=await db.doc(`marketplacePedidos/${lock.pedidoId}`).get();if(p.exists){if(!ids.includes(p.id)){ids.push(p.id);await sessionRef.update({pedidoIds:ids,currentIndex:nextIndex,actualizadoEn:FieldValue.serverTimestamp()});}return {completed:false,pedidoId:p.id,folio:p.data().folio,checkoutUrl:p.data().mpCheckoutUrl,tiendaActual:nextIndex+1,totalTiendas:session.groups.length};}}
+  if(lock?.busy)return {completed:false,waiting:true,message:'Estamos preparando el checkout de la siguiente tienda. Vuelve a intentar en unos segundos.'};
+  const input=session.input||{},config=await getOperationConfig(),base=requireHttpsUrl(baseUrl()),win={desde:session.fechaEstimadaDesde.toDate(),hasta:session.fechaEstimadaHasta.toDate()};
+  const nextPedidoId=lock?.pedidoId||db.collection('marketplacePedidos').doc().id;
+  await lockRef.set({index:nextIndex,pedidoId:nextPedidoId,estado:'creando',actualizadoEn:FieldValue.serverTimestamp()},{merge:true});
+  try{
+    const next=await crearPedidoVendedorMarketplace({uid,email:request.auth.token.email,input,group:session.groups[nextIndex],sellerIndex:nextIndex,sessionId,deliveryFee:Number(session.deliveryFee||0),commissionPct:Number(session.commissionPct||0),config,matchedCoverage:session.matchedCoverage,base,win,pedidoId:nextPedidoId});
+    ids.push(next.pedidoId);await sessionRef.update({pedidoIds:ids,currentIndex:nextIndex,actualizadoEn:FieldValue.serverTimestamp()});await lockRef.set({index:nextIndex,pedidoId:next.pedidoId,estado:'creado',actualizadoEn:FieldValue.serverTimestamp()},{merge:true});
+    return {...next,completed:false,tiendaActual:nextIndex+1,totalTiendas:session.groups.length};
+  }catch(err){await lockRef.set({index:nextIndex,estado:'error',error:String(err?.message||err),actualizadoEn:FieldValue.serverTimestamp()},{merge:true});throw new HttpsError('failed-precondition',`El pago anterior está confirmado, pero no se pudo iniciar el siguiente vendedor: ${err.message||'error'}`);}
+});
+
+// Cierra una compra secuencial cuando el comprador no desea continuar. Nunca revierte pedidos ya pagados.
+export const marketplaceCerrarCheckoutSesion = onCall({region:REGION},async request=>{
+  const uid=requireAuth(request),sessionId=String(request.data?.sessionId||'');if(!sessionId)throw new HttpsError('invalid-argument','Falta la sesión de compra.');
+  const sessionRef=db.doc(`marketplaceCheckoutSessions/${sessionId}`),snap=await sessionRef.get();if(!snap.exists||snap.data().clienteId!==uid)throw new HttpsError('not-found','No se encontró la sesión.');
+  const session=snap.data();if(session.estado==='completada'||session.estado==='cancelada')return {ok:true};
+  const ids=session.pedidoIds||[];
+  for(let i=0;i<session.groups.length;i++){
+    const found=await db.collection('marketplacePedidos').where('checkoutSessionId','==',sessionId).limit(20).get();
+    const child=found.docs.find(d=>Number(d.data().checkoutSellerIndex)===i);
+    if(child){const doc=child;if(doc.data().pagoEstado!=='aprobado')await liberarReservaMarketplace(doc.ref,'cancelado','El comprador detuvo la compra secuencial.');continue;}
+    // Aún no existe orden de Mercado Pago para esta tienda, pero sus unidades fueron reservadas al iniciar la sesión.
+    const group=session.groups[i];await db.runTransaction(async tx=>{const refs=group.items.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)})),snaps=[];for(const row of refs)snaps.push(await tx.get(row.ref));refs.forEach((row,j)=>{if(snaps[j].exists)tx.update(row.ref,{reservado:Math.max(0,Number(snaps[j].data().reservado||0)-Number(row.item.cantidad||0)),actualizadoEn:FieldValue.serverTimestamp()});});});
+  }
+  await sessionRef.update({estado:'cancelada',canceladaEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});return {ok:true};
+});
+
+// Limpia también las reservas de tiendas cuyo checkout aún no se ha creado si la sesión se abandona.
+export const marketplaceExpirarSesionesCheckout = onSchedule({region:REGION,schedule:'every 1 minutes',timeZone:'America/Mexico_City'},async()=>{
+  const now=Timestamp.now();
+  const sessions=await db.collection('marketplaceCheckoutSessions').where('estado','==','en_pago').limit(100).get();
+  for(const sessionDoc of sessions.docs){
+    const session=sessionDoc.data();if(!session.expiraEn||session.expiraEn.toMillis()>now.toMillis())continue;
+    for(let i=0;i<(session.groups||[]).length;i++){
+      const found=await db.collection('marketplacePedidos').where('checkoutSessionId','==',sessionDoc.id).limit(20).get();
+      const child=found.docs.find(d=>Number(d.data().checkoutSellerIndex)===i);
+      if(child){const orderDoc=child;if(orderDoc.data().pagoEstado!=='aprobado')await liberarReservaMarketplace(orderDoc.ref,'expirado','La sesión de compra secuencial expiró.');continue;}
+      const group=session.groups[i];
+      await db.runTransaction(async tx=>{const rows=group.items.map(item=>({item,ref:db.doc(`marketplaceProductos/${item.productoId}`)})),snaps=[];for(const row of rows)snaps.push(await tx.get(row.ref));rows.forEach((row,j)=>{if(snaps[j].exists)tx.update(row.ref,{reservado:Math.max(0,Number(snaps[j].data().reservado||0)-Number(row.item.cantidad||0)),actualizadoEn:FieldValue.serverTimestamp()});});});
+    }
+    await sessionDoc.ref.update({estado:'expirada',expiradaEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+  }
 });
 
 // Libera reservas de checkouts abandonados. Si un pago llega tarde, el webhook lo marca para revisión/reembolso.
@@ -175,13 +262,26 @@ export const marketplaceMpWebhook = onRequest(
         return;
       }
 
-      const pedidoId = String(
+      // Mercado Pago puede notificar únicamente el ID de la orden. Primero
+      // intentamos obtener el pedido desde el payload; si no viene, lo
+      // resolvemos por mpOrderId guardado por el servidor.
+      let pedidoId = String(
         req.query.pedidoId ||
         req.body?.data?.pedidoId ||
         req.body?.metadata?.pedidoId ||
         ''
       );
       const orderId = String(req.body?.data?.id || req.query['data.id'] || req.query.id || '');
+      if (!orderId) {
+        console.warn('Webhook sin ID de orden de Mercado Pago.');
+        res.status(200).send('ignored-no-order-id');
+        return;
+      }
+      if (!pedidoId) {
+        const byMpOrder = await db.collection('marketplacePedidos')
+          .where('mpOrderId', '==', orderId).limit(1).get();
+        if (!byMpOrder.empty) pedidoId = byMpOrder.docs[0].id;
+      }
 
       console.info('Marketplace webhook recibido', {
         pedidoId: pedidoId || null,
@@ -189,12 +289,11 @@ export const marketplaceMpWebhook = onRequest(
         tipo: String(req.query.type || req.query.topic || req.body?.type || '')
       });
 
-      if (!pedidoId || !orderId) {
-        console.warn('Webhook sin pedidoId u orderId; no hay operación asociable.', {
-          pedidoId: pedidoId || null,
-          orderId: orderId || null
-        });
-        res.status(200).send('ignored');
+      if (!pedidoId) {
+        console.warn('No se encontró un pedido local asociado al ID de orden recibido.', { orderId });
+        // Se responde 500 para que Mercado Pago reintente si la escritura local
+        // del pedido y la notificación llegaron prácticamente al mismo tiempo.
+        res.status(500).send('order-association-pending');
         return;
       }
 
