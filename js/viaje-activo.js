@@ -3192,239 +3192,124 @@ async function finalizarCompraTiendaActual() {
 
 
             // =========================================
-            // LEER INVENTARIOS
+            // DETERMINAR PENDIENTES DESDE EL PEDIDO FRESCO
             // =========================================
-
-            const inventarios =
-                [];
-
-
-            for (
-                const item
-                of productosProcesados
-            ) {
-
-                const inventarioId =
-                    `${tiendaId}_${item.productoId}`;
-
-
-                const inventarioRef =
-                    doc(
-                        db,
-                        "inventarios",
-                        inventarioId
-                    );
-
-
-                const inventarioSnapshot =
-                    await transaction.get(
-                        inventarioRef
-                    );
-
-
-                if (
-                    !inventarioSnapshot.exists()
-                ) {
-
-                    throw new Error(
-                        `No se encontró el inventario de "${item.nombre}".`
-                    );
-
+            // No confiamos en el estado local para decidir si ya se procesó.
+            // El pedido leído dentro de la transacción es la fuente de verdad.
+            const seleccionPorProducto = new Map();
+            productosProcesados.forEach(item => {
+                const key = String(item.productoId);
+                const anterior = seleccionPorProducto.get(key);
+                if (anterior && anterior.estado !== item.estado) {
+                    throw new Error(`El producto "${item.nombre}" tiene estados de compra contradictorios.`);
                 }
+                if (!anterior) seleccionPorProducto.set(key, item);
+            });
 
-
-                inventarios.push({
-
-                    ...item,
-
-                    referencia:
-                        inventarioRef,
-
-                    snapshot:
-                        inventarioSnapshot
-
+            const lineasPendientes = productosPedido
+                .filter(producto => {
+                    const productoTiendaId = producto.tiendaId || producto.idTienda || producto.tienda_id || producto.tienda?.id || producto.tienda?.tiendaId;
+                    const productoId = producto.productoId || producto.id;
+                    return String(productoTiendaId) === String(tiendaId)
+                        && producto.inventarioProcesado !== true
+                        && seleccionPorProducto.has(String(productoId));
+                })
+                .map(producto => {
+                    const productoId = producto.productoId || producto.id;
+                    const seleccion = seleccionPorProducto.get(String(productoId));
+                    const cantidadSolicitada = Number(producto.cantidad ?? producto.qty ?? producto.cantidadSolicitada ?? 1);
+                    if (!Number.isFinite(cantidadSolicitada) || cantidadSolicitada <= 0) {
+                        throw new Error(`La cantidad de "${producto.nombre || seleccion.nombre}" no es válida en el pedido actual.`);
+                    }
+                    return {
+                        productoId: String(productoId),
+                        cantidadSolicitada,
+                        estado: seleccion.estado,
+                        nombre: producto.nombre || seleccion.nombre || "Producto",
+                        precio: Number(producto.precio ?? producto.precioUnitario ?? producto.precioVenta ?? seleccion.precio ?? 0) || 0
+                    };
                 });
 
+            if (lineasPendientes.length === 0) {
+                console.log("ℹ️ MOTI GO: esta tienda ya no tiene productos pendientes; se evita un segundo descuento.");
+                return;
             }
 
-
-            // =========================================
-            // ACTUALIZAR INVENTARIO
-            // =========================================
-
-            inventarios.forEach(
-                item => {
-
-                    const datos =
-                        item.snapshot.data();
-
-
-                    const existencia =
-                        Number(
-                            datos.existencia || 0
-                        );
-
-
-                    const reservado =
-                        Number(
-                            datos.reservado || 0
-                        );
-
-
-                    // =================================
-                    // SEGURIDAD DE RESERVA
-                    // =================================
-
-                    if (
-                        reservado <
-                        item.cantidadSolicitada
-                    ) {
-
-                        throw new Error(
-                            `La reserva de "${item.nombre}" no coincide con la cantidad solicitada.`
-                        );
-
+            // Agrupar líneas repetidas del mismo producto. Cada inventario
+            // se consulta y modifica una sola vez por transacción.
+            const gruposInventario = new Map();
+            lineasPendientes.forEach(item => {
+                const key = item.productoId;
+                const grupo = gruposInventario.get(key);
+                if (grupo) {
+                    if (grupo.estado !== item.estado) {
+                        throw new Error(`El producto "${item.nombre}" tiene estados de compra contradictorios.`);
                     }
-
-
-                    // =================================
-                    // PRODUCTO DISPONIBLE
-                    // =================================
-
-                    if (
-                        item.estado === "disponible"
-                    ) {
-
-                        if (
-                            existencia <
-                            item.cantidadSolicitada
-                        ) {
-
-                            throw new Error(
-                                `La existencia actual de "${item.nombre}" ya no es suficiente.`
-                            );
-
-                        }
-
-
-                        const nuevaExistencia =
-                            existencia -
-                            item.cantidadSolicitada;
-
-
-                        const nuevoReservado =
-                            reservado -
-                            item.cantidadSolicitada;
-
-
-                        transaction.update(
-
-                            item.referencia,
-
-                            {
-
-                                existencia:
-                                    nuevaExistencia,
-
-                                reservado:
-                                    nuevoReservado,
-
-                                disponible:
-                                    nuevaExistencia > 0,
-
-                                actualizadoEn:
-                                    serverTimestamp()
-
-                            }
-
-                        );
-
-
-                        console.log(
-                            "📦 MOTI GO: preparando descuento de inventario:",
-                            item.nombre,
-                            {
-
-                                existenciaAntes:
-                                    existencia,
-
-                                cantidadComprada:
-                                    item.cantidadSolicitada,
-
-                                existenciaNueva:
-                                    nuevaExistencia,
-
-                                reservadoAntes:
-                                    reservado,
-
-                                reservadoNuevo:
-                                    nuevoReservado
-
-                            }
-                        );
-
-                    }
-
-
-                    // =================================
-                    // PRODUCTO NO DISPONIBLE
-                    // =================================
-
-                    else {
-
-                        const nuevoReservado =
-                            reservado -
-                            item.cantidadSolicitada;
-
-
-                        transaction.update(
-
-                            item.referencia,
-
-                            {
-
-                                reservado:
-                                    Math.max(
-                                        nuevoReservado,
-                                        0
-                                    ),
-
-                                disponible:
-                                    existencia > 0,
-
-                                actualizadoEn:
-                                    serverTimestamp()
-
-                            }
-
-                        );
-
-
-                        console.log(
-                            "❌ MOTI GO: producto no disponible:",
-                            item.nombre,
-                            {
-
-                                existencia:
-                                    existencia,
-
-                                reservadoAntes:
-                                    reservado,
-
-                                reservadoNuevo:
-                                    Math.max(
-                                        nuevoReservado,
-                                        0
-                                    )
-
-                            }
-                        );
-
-                    }
-
+                    grupo.cantidadSolicitada += item.cantidadSolicitada;
+                    grupo.nombres.push(item.nombre);
+                } else {
+                    gruposInventario.set(key, {
+                        ...item,
+                        cantidadSolicitada: item.cantidadSolicitada,
+                        nombres: [item.nombre]
+                    });
                 }
-            );
+            });
 
+            // Todas las lecturas de inventario ocurren antes de las escrituras.
+            const inventarios = [];
+            for (const item of gruposInventario.values()) {
+                const inventarioRef = doc(db, "inventarios", `${tiendaId}_${item.productoId}`);
+                const inventarioSnapshot = await transaction.get(inventarioRef);
+                if (!inventarioSnapshot.exists()) {
+                    throw new Error(`No se encontró el inventario de "${item.nombre}".`);
+                }
+                inventarios.push({ ...item, referencia: inventarioRef, snapshot: inventarioSnapshot });
+            }
+
+            // =========================================
+            // ACTUALIZAR INVENTARIO AGRUPADO
+            // =========================================
+            inventarios.forEach(item => {
+                const datos = item.snapshot.data();
+                const existencia = Number(datos.existencia || 0);
+                const reservado = Number(datos.reservado || 0);
+
+                if (reservado < item.cantidadSolicitada) {
+                    throw new Error(`La reserva de "${item.nombres.join(', ')}" no coincide con la cantidad solicitada.`);
+                }
+
+                if (item.estado === "disponible" && existencia < item.cantidadSolicitada) {
+                    throw new Error(`La existencia actual de "${item.nombres.join(', ')}" ya no es suficiente.`);
+                }
+
+                const nuevaExistencia = item.estado === "disponible"
+                    ? existencia - item.cantidadSolicitada
+                    : existencia;
+                const nuevoReservado = reservado - item.cantidadSolicitada;
+
+                transaction.update(item.referencia, {
+                    ...(item.estado === "disponible" ? { existencia: nuevaExistencia } : {}),
+                    reservado: nuevoReservado,
+                    disponible: nuevaExistencia > 0,
+                    actualizadoEn: serverTimestamp()
+                });
+
+                console.log("📦 MOTI GO: inventario procesado:", item.productoId, {
+                    estado: item.estado,
+                    existenciaAntes: existencia,
+                    existenciaNueva: nuevaExistencia,
+                    cantidad: item.cantidadSolicitada,
+                    reservadoAntes: reservado,
+                    reservadoNuevo: nuevoReservado
+                });
+            });
+
+            const procesadosPorProducto = new Map();
+            lineasPendientes.forEach(item => {
+                const key = String(item.productoId);
+                if (!procesadosPorProducto.has(key)) procesadosPorProducto.set(key, item.estado);
+            });
 
             // =================================================
             // MARCAR PRODUCTOS PROCESADOS
@@ -3437,7 +3322,9 @@ async function finalizarCompraTiendaActual() {
                         const productoTiendaId =
                             producto.tiendaId ||
                             producto.idTienda ||
-                            producto.tienda_id;
+                            producto.tienda_id ||
+                            producto.tienda?.id ||
+                            producto.tienda?.tiendaId;
 
 
                         if (
@@ -3454,25 +3341,16 @@ async function finalizarCompraTiendaActual() {
                         }
 
 
-                        const procesado =
-                            productosProcesados.find(
-                                item =>
-
-                                    String(
-                                        item.productoId
-                                    ) ===
-                                    String(
-                                        producto.productoId
-                                    )
-                            );
+                        const productoIdActual =
+                            producto.productoId || producto.id;
+                        const estadoProcesado =
+                            procesadosPorProducto.get(String(productoIdActual));
 
 
                         if (
-                            !procesado
+                            !estadoProcesado
                         ) {
-
                             return producto;
-
                         }
 
 
@@ -3486,8 +3364,7 @@ async function finalizarCompraTiendaActual() {
 
 
                         const disponible =
-                            procesado.estado ===
-                            "disponible";
+                            estadoProcesado === "disponible";
 
 
                         return {
@@ -3495,14 +3372,14 @@ async function finalizarCompraTiendaActual() {
                             ...producto,
 
                             estadoCompra:
-                                procesado.estado,
+                                estadoProcesado,
 
                             inventarioProcesado:
                                 true,
 
                             cantidadComprada:
                                 disponible
-                                    ? procesado.cantidadSolicitada
+                                    ? Number(producto.cantidad ?? producto.qty ?? producto.cantidadSolicitada ?? 1)
                                     : 0
 
                         };
@@ -3533,7 +3410,9 @@ async function finalizarCompraTiendaActual() {
                     const productoTiendaId =
                         producto.tiendaId ||
                         producto.idTienda ||
-                        producto.tienda_id;
+                        producto.tienda_id ||
+                        producto.tienda?.id ||
+                        producto.tienda?.tiendaId;
 
 
                     if (

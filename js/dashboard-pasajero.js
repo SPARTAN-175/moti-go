@@ -10377,225 +10377,79 @@ productosTiendaHTML += `
 // MOTI GO - LIBERAR RESERVAS AL CANCELAR
 // =====================================================
 
-async function liberarReservasPedido(
-    pedido
-) {
-
-    const productos =
-        Array.isArray(
-            pedido.productos
-        )
-            ? pedido.productos
-            : [];
-
-
-    if (
-        productos.length === 0
-    ) {
-
-        return;
-
-    }
-
-
-    await runTransaction(
-
-        db,
-
-        async transaction => {
-
-            const inventarios =
-                [];
-
-
-            // =============================================
-            // LEER INVENTARIOS
-            // =============================================
-
-            for (
-                const producto
-                of productos
-            ) {
-
-                const productoId =
-                    producto.productoId ||
-                    producto.id;
-
-
-                const tiendaId =
-                    producto.tiendaId ||
-                    producto.tienda?.id;
-
-
-                const cantidad =
-                    Number(
-                        producto.cantidad ||
-                        0
-                    );
-
-
-                if (
-                    !productoId ||
-                    !tiendaId ||
-                    cantidad <= 0
-                ) {
-
-                    continue;
-
-                }
-
-
-                // -----------------------------------------
-                // Si ya fue procesado, NO liberar reserva
-                // -----------------------------------------
-
-                if (
-                    producto.inventarioProcesado ===
-                    true
-                ) {
-
-                    console.log(
-                        "ℹ️ MOTI GO: producto ya procesado, no se libera reserva:",
-                        productoId
-                    );
-
-                    continue;
-
-                }
-
-
-                const inventarioId =
-                    `${tiendaId}_${productoId}`;
-
-
-                const inventarioRef =
-                    doc(
-                        db,
-                        "inventarios",
-                        inventarioId
-                    );
-
-
-                const inventarioSnapshot =
-                    await transaction.get(
-                        inventarioRef
-                    );
-
-
-                if (
-                    !inventarioSnapshot.exists()
-                ) {
-
-                    console.warn(
-                        "⚠️ MOTI GO: no se encontró inventario para liberar:",
-                        inventarioId
-                    );
-
-                    continue;
-
-                }
-
-
-                inventarios.push({
-
-                    referencia:
-                        inventarioRef,
-
-                    snapshot:
-                        inventarioSnapshot,
-
-                    cantidad
-
-                });
-
-            }
-
-
-            // =============================================
-            // LIBERAR RESERVAS
-            // =============================================
-
-            inventarios.forEach(
-                item => {
-
-                    const datos =
-                        item.snapshot.data();
-
-
-                    const reservadoActual =
-                        Number(
-                            datos.reservado ||
-                            0
-                        );
-
-
-                    const nuevoReservado =
-                        Math.max(
-                            0,
-                            reservadoActual -
-                            item.cantidad
-                        );
-
-
-                    const existencia =
-                        Number(
-                            datos.existencia ||
-                            0
-                        );
-
-
-                    transaction.update(
-
-                        item.referencia,
-
-                        {
-
-                            reservado:
-                                nuevoReservado,
-
-                            disponible:
-                                existencia >
-                                nuevoReservado,
-
-                            actualizadoEn:
-                                serverTimestamp()
-
-                        }
-
-                    );
-
-
-                    console.log(
-                        "🔓 MOTI GO: reserva liberada:",
-                        {
-                            inventario:
-                                item.referencia.id,
-
-                            cantidad:
-                                item.cantidad,
-
-                            reservadoAntes:
-                                reservadoActual,
-
-                            reservadoNuevo:
-                                nuevoReservado
-
-                        }
-                    );
-
-                }
-
-            );
-
+async function cancelarPedidoYLiberarReservas(referenciaPedido) {
+    return await runTransaction(db, async transaction => {
+        const pedidoSnapshot = await transaction.get(referenciaPedido);
+        if (!pedidoSnapshot.exists()) throw new Error("El pedido ya no existe.");
+
+        const pedidoActual = pedidoSnapshot.data();
+        const estadoActual = pedidoActual.estado || "";
+        if (estadoActual === "cancelado") {
+            return { cancelado: true, yaCancelado: true, pedido: pedidoActual };
+        }
+        if (!pedidoPuedeSerCancelado(estadoActual)) {
+            throw new Error("Este pedido ya está en proceso de entrega y ya no puede cancelarse.");
         }
 
-    );
+        const productos = Array.isArray(pedidoActual.productos) ? pedidoActual.productos : [];
+        const grupos = new Map();
 
+        productos.forEach(producto => {
+            if (producto.inventarioProcesado === true) return;
 
-    console.log(
-        "✅ MOTI GO: reservas liberadas correctamente."
-    );
+            const productoId = producto.productoId || producto.id;
+            const tiendaId = producto.tiendaId || producto.idTienda || producto.tienda_id || producto.tienda?.id || producto.tienda?.tiendaId;
+            const cantidad = Number(producto.cantidad ?? producto.qty ?? producto.cantidadSolicitada ?? 0);
+            if (!productoId || !tiendaId || !Number.isFinite(cantidad) || cantidad <= 0) return;
 
+            const inventarioId = `${tiendaId}_${productoId}`;
+            const existente = grupos.get(inventarioId);
+            if (existente) existente.cantidad += cantidad;
+            else grupos.set(inventarioId, {
+                inventarioId,
+                cantidad,
+                referencia: doc(db, "inventarios", inventarioId)
+            });
+        });
+
+        // Leer todos los inventarios únicos antes de escribir cualquiera.
+        const inventarios = [];
+        for (const grupo of grupos.values()) {
+            const snapshot = await transaction.get(grupo.referencia);
+            if (snapshot.exists()) inventarios.push({ ...grupo, snapshot });
+            else console.warn("⚠️ MOTI GO: no se encontró inventario al liberar reserva:", grupo.inventarioId);
+        }
+
+        inventarios.forEach(item => {
+            const datos = item.snapshot.data();
+            const existencia = Number(datos.existencia || 0);
+            const reservadoActual = Number(datos.reservado || 0);
+            const nuevoReservado = Math.max(0, reservadoActual - item.cantidad);
+
+            transaction.update(item.referencia, {
+                reservado: nuevoReservado,
+                // Debe coincidir exactamente con las reglas de Firestore.
+                disponible: existencia > 0,
+                actualizadoEn: serverTimestamp()
+            });
+
+            console.log("🔓 MOTI GO: reserva liberada dentro de cancelación atómica:", {
+                inventario: item.inventarioId,
+                cantidad: item.cantidad,
+                reservadoAntes: reservadoActual,
+                reservadoNuevo: nuevoReservado
+            });
+        });
+
+        transaction.update(referenciaPedido, {
+            estado: "cancelado",
+            canceladoEn: serverTimestamp(),
+            canceladoPor: "cliente",
+            actualizadoEn: serverTimestamp()
+        });
+
+        return { cancelado: true, yaCancelado: false, pedido: pedidoActual };
+    });
 }
 
 // =====================================================
@@ -10759,141 +10613,42 @@ function configurarBotonCancelarPedido(
 
 
 // =====================================================
-// LIBERAR REPARTIDOR SI EL PEDIDO YA ESTABA ASIGNADO
+// CANCELAR PEDIDO Y LIBERAR INVENTARIO EN UNA SOLA TRANSACCIÓN
 // =====================================================
+const resultadoCancelacion = await cancelarPedidoYLiberarReservas(referencia);
 
-const repartidorId =
-    datosActuales.repartidorId;
-
-
-if (
-    repartidorId
-) {
-
-    console.log(
-        "🧹 MOTI GO: pedido tiene repartidor asignado:",
-        repartidorId
-    );
-
-
-    const repartidorRef =
-        doc(
-            db,
-            "usuarios",
-            repartidorId
-        );
-
-
-    const repartidorSnapshot =
-        await getDoc(
-            repartidorRef
-        );
-
-
-    if (
-        repartidorSnapshot.exists()
-    ) {
-
-        const datosRepartidor =
-            repartidorSnapshot.data();
-
-
-        const viajeActivo =
-            datosRepartidor.viajeActivo;
-
-
-        // =============================================
-        // OBTENER ID DEL PEDIDO ACTIVO
-        // =============================================
-
-        const pedidoActivoId =
-            typeof viajeActivo === "string"
-                ? viajeActivo
-                : viajeActivo?.pedidoId;
-
-
-        // =============================================
-        // SOLO LIBERAR SI ES ESTE MISMO PEDIDO
-        // =============================================
-
-        if (
-            pedidoActivoId ===
-            pedido.id
-        ) {
-
-            await updateDoc(
-                repartidorRef,
-                {
-
-                    estadoServicio:
-                        "disponible",
-
-                    viajeActivo:
-                        null,
-
-                    actualizadoEn:
-                        serverTimestamp()
-
-                }
-            );
-
-
-            console.log(
-                "✅ MOTI GO: repartidor liberado:",
-                repartidorId
-            );
-
-        }
-        else {
-
-            console.warn(
-                "⚠️ MOTI GO: el repartidor no tiene este pedido como viaje activo. No se modificará."
-            );
-
-        }
-
-    }
-    else {
-
-        console.warn(
-            "⚠️ MOTI GO: no se encontró el repartidor:",
-            repartidorId
-        );
-
-    }
-
+if (!resultadoCancelacion.cancelado) {
+    throw new Error("No se pudo confirmar la cancelación del pedido.");
 }
 
-// =====================================================
-// LIBERAR RESERVAS DEL PEDIDO
-// =====================================================
+// Liberar al repartidor solamente después de confirmar la cancelación.
+const repartidorId = resultadoCancelacion.pedido?.repartidorId || datosActuales.repartidorId;
+if (repartidorId) {
+    try {
+        const repartidorRef = doc(db, "usuarios", repartidorId);
+        const repartidorSnapshot = await getDoc(repartidorRef);
+        if (repartidorSnapshot.exists()) {
+            const datosRepartidor = repartidorSnapshot.data();
+            const viajeActivo = datosRepartidor.viajeActivo;
+            const pedidoActivoId = typeof viajeActivo === "string" ? viajeActivo : viajeActivo?.pedidoId;
 
-await liberarReservasPedido(
-    datosActuales
-);
-                
-// =====================================================
-// CANCELAR PEDIDO
-// =====================================================
-
-await updateDoc(
-    referencia,
-    {
-
-        estado:
-            "cancelado",
-
-        canceladoEn:
-            serverTimestamp(),
-
-        canceladoPor:
-            "cliente",
-
-        actualizadoEn:
-            serverTimestamp()
-
+            if (pedidoActivoId === pedido.id) {
+                await updateDoc(repartidorRef, {
+                    estadoServicio: "disponible",
+                    viajeActivo: null,
+                    actualizadoEn: serverTimestamp()
+                });
+                console.log("✅ MOTI GO: repartidor liberado:", repartidorId);
+            } else {
+                console.warn("⚠️ MOTI GO: el repartidor ya no tiene este pedido como viaje activo; no se modificó.");
+            }
+        }
+    } catch (errorRepartidor) {
+        // El pedido y el inventario ya están cancelados de forma atómica.
+        // No revertimos la cancelación por un fallo secundario al liberar al repartidor.
+        console.error("⚠️ MOTI GO: no se pudo liberar automáticamente al repartidor:", errorRepartidor);
     }
-);
+}
 
 // Si el pedido estaba en lista de espera, retirarlo de las solicitudes
 // activas. Se conserva 7 días para trazabilidad y luego puede eliminarse
