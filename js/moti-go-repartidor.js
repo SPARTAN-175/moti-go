@@ -1487,214 +1487,36 @@ async function aceptarPedido(
             );
 
 
-        // =================================================
-        // VALIDAR PERFIL Y ACEPTAR ATÓMICAMENTE
-        // La transacción evita aceptar una solicitud que el
-        // despachador ya haya reasignado o vencido.
-        // =================================================
+        // La validación y la asignación atómica se realizan en Cloud Function.
+        // Así la aceptación normal y la de lista de espera comparten la misma
+        // validación de identidad, disponibilidad y estado del pedido.
 
-        const repartidorRef = doc(db, "usuarios", usuarioRepartidor.uid);
-        const repartidorSnapshot = await getDoc(repartidorRef);
-
-        if (!repartidorSnapshot.exists()) {
-            throw new Error("No se encontró el perfil del repartidor.");
-        }
-
-        const datosRepartidor = repartidorSnapshot.data();
-
-        if (datosRepartidor.tipo !== "repartidor") {
-            throw new Error("La cuenta autenticada no tiene perfil de repartidor.");
-        }
-
-        if (pedido.esListaEspera === true && (datosRepartidor.estadoServicio !== "disponible" || datosRepartidor.viajeActivo)) {
-            throw new Error("Tienes un viaje activo. Podrás aceptar este mandadito cuando termines.");
-        }
-
-        const esFundador = datosRepartidor.esFundador === true;
-        const nombreRepartidor =
-            datosRepartidor.nombre ||
-            usuarioRepartidor.displayName ||
-            pedido.repartidorNombre ||
-            "";
-
-        if (pedido.esListaEspera === true) {
-            const waitRef = doc(db, "listaEsperaMandaditos", pedido.id);
-            const batch = writeBatch(db);
-            batch.update(waitRef, {
-                estado: "asignado",
-                repartidorId: usuarioRepartidor.uid,
-                repartidorNombre: nombreRepartidor,
-                asignadoEn: serverTimestamp(),
-                actualizadoEn: serverTimestamp()
-            });
-            batch.update(pedidoRef, {
-                estado: "asignado", repartidorId: usuarioRepartidor.uid,
-                repartidorNombre: nombreRepartidor, esFundador,
-                repartidorEsFundador: esFundador,
-                fundadorId: esFundador ? usuarioRepartidor.uid : null,
-                fundadorNombre: esFundador ? nombreRepartidor : null,
-                fechaAsignacion: serverTimestamp(), actualizadoEn: serverTimestamp()
-            });
-            await batch.commit();
-            const pedidoCompleto = await getDoc(pedidoRef);
-            if (!pedidoCompleto.exists()) throw new Error("El pedido no está disponible después de aceptarlo.");
-            pedidoActual = { id: pedido.id, ...pedidoCompleto.data() };
-            limpiarSolicitud(pedido.id);
-            try {
-                await updateDoc(repartidorRef, {
-                    viajeActivo: { pedidoId: pedido.id, estado: "asignado", iniciadoEn: serverTimestamp() },
-                    estadoServicio: "ocupado", actualizadoEn: serverTimestamp()
-                });
-            } catch (errorViaje) {
-                console.error("MOTI GO: el pedido se asignó, pero no se pudo actualizar el estado del repartidor", errorViaje);
-            }
-            mostrarAviso("Mandadito aceptado", "El pedido quedó asignado a ti.");
-            return;
-        }
-
-        const resultadoAceptacion = await runTransaction(db, async (transaction) => {
-            const pedidoSnapshot = await transaction.get(pedidoRef);
-
-            if (!pedidoSnapshot.exists()) {
-                return { ok: false, motivo: "no_existe" };
-            }
-
-            const datos = pedidoSnapshot.data();
-
-            if (
-                datos.estado !== "solicitud_repartidor" ||
-                datos.repartidorId !== usuarioRepartidor.uid
-            ) {
-                return { ok: false, motivo: "no_disponible" };
-            }
-
-            transaction.update(pedidoRef, {
-                estado: "asignado",
-                repartidorId: usuarioRepartidor.uid,
-                repartidorNombre: nombreRepartidor,
-                esFundador,
-                repartidorEsFundador: esFundador,
-                fundadorId: esFundador ? usuarioRepartidor.uid : null,
-                fundadorNombre: esFundador ? nombreRepartidor : null,
-                fechaAsignacion: serverTimestamp(),
-                actualizadoEn: serverTimestamp()
-            });
-
-            return { ok: true, datosActuales: datos };
+        const aceptarEnServidor = httpsCallable(functions, "motiGoAceptarPedido");
+        const respuesta = await aceptarEnServidor({
+            pedidoId: pedido.id,
+            esListaEspera: pedido.esListaEspera === true
         });
 
-        if (!resultadoAceptacion.ok) {
-            limpiarSolicitud(pedido.id);
-            mostrarAviso(
-                "Solicitud no disponible",
-                "El pedido ya venció, fue rechazado o se asignó a otro repartidor."
-            );
-            return;
+        if (!respuesta?.data?.ok) {
+            throw new Error("Firebase no confirmó la aceptación del pedido.");
         }
 
-        const datosActuales = resultadoAceptacion.datosActuales;
-
-        console.log("🎉 MOTI GO: aceptación confirmada por Firebase:", pedido.id);
-
-        pedidoActual =
-{
-    id:
-        pedido.id,
-
-    ...datosActuales,
-
-    estado:
-        "asignado",
-
-    repartidorId:
-        usuarioRepartidor.uid,
-
-    repartidorNombre:
-        nombreRepartidor
-};
-
-
-        limpiarSolicitud(
-            pedido.id
-        );
-
-
-        console.log(
-            "🎉 MOTI GO - PEDIDO ACEPTADO:",
-            pedido.id
-        );
-
-
-        console.log(
-            "🛵 MOTI GO - REPARTIDOR ASIGNADO:",
-            usuarioRepartidor.uid
-        );
-
-
-        // =================================================
-        // GUARDAR VIAJE ACTIVO
-        // =================================================
-
-        try {
-
-            const repartidorRef =
-                doc(
-                    db,
-                    "usuarios",
-                    usuarioRepartidor.uid
-                );
-
-
-            await updateDoc(
-
-                repartidorRef,
-
-                {
-
-                    viajeActivo:
-                        {
-
-                            pedidoId:
-                                pedido.id,
-
-                            estado:
-                                "asignado",
-
-                            iniciadoEn:
-                                serverTimestamp()
-
-                        },
-
-                    estadoServicio:
-                        "ocupado",
-
-                    actualizadoEn:
-                        serverTimestamp()
-
-                }
-
-            );
-
-
-            console.log(
-                "📌 MOTI GO: viaje activo guardado."
-            );
-
-        }
-        catch (
-            errorViaje
-        ) {
-
-            console.error(
-                "⚠️ MOTI GO: no se pudo guardar viaje activo:",
-                errorViaje
-            );
-
+        const pedidoCompleto = await getDoc(pedidoRef);
+        if (!pedidoCompleto.exists()) {
+            throw new Error("El pedido no está disponible después de aceptarlo.");
         }
 
+        pedidoActual = {
+            id: pedido.id,
+            ...pedidoCompleto.data(),
+            estado: "asignado",
+            repartidorId: usuarioRepartidor.uid
+        };
 
+        limpiarSolicitud(pedido.id);
+        console.log("🎉 MOTI GO: aceptación confirmada por servidor:", pedido.id);
         mostrarAviso(
-            "Pedido aceptado",
+            pedido.esListaEspera === true ? "Mandadito aceptado" : "Pedido aceptado",
             "El pedido ha sido asignado a ti."
         );
 
