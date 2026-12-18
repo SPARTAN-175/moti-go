@@ -216,5 +216,72 @@ async function saveSellerProfile(){
 async function loadSellerApplications(){if(state.role?.rol!=='admin')return;const host=$('sellerApplicationsList');if(!host)return;host.innerHTML='<p class="muted small">Cargando solicitudes…</p>';try{const result=await callListSellerApplications({});state.sellerApplications=result.data?.applications||[];host.innerHTML=state.sellerApplications.map(a=>`<div class="ops-card"><div class="ops-card-header"><div><b>${esc(a.tiendaNombre||a.nombre||'Negocio')}</b><p>${esc(a.nombre||'')} · ${esc(a.telefono||'')} · ${esc(a.email||'')}</p><p>${esc(a.direccionVendedor||'')} · ${esc(a.zonaVendedor||'')}</p><p>Estado: ${esc(a.estadoVendedor||a.estadoSolicitud||'pendiente')} · UID: ${esc(a.uid)}</p></div><span class="status-pill">${esc(a.estadoVendedor||a.estadoSolicitud||'pendiente')}</span></div><div class="ops-actions">${!a.verificadoAdmin?`<button class="primary-btn" data-seller-approve="${esc(a.uid)}">Aprobar vendedor</button><button class="secondary-btn" data-seller-reject="${esc(a.uid)}">Rechazar</button>`:`<button class="secondary-btn" data-seller-suspend="${esc(a.uid)}">Suspender</button>`}</div></div>`).join('')||'<p class="muted small">No hay solicitudes pendientes ni vendedores por revisar.</p>';host.querySelectorAll('[data-seller-approve]').forEach(b=>b.addEventListener('click',()=>resolveSellerApplication(b.dataset.sellerApprove,'aprobar',b)));host.querySelectorAll('[data-seller-reject]').forEach(b=>b.addEventListener('click',()=>resolveSellerApplication(b.dataset.sellerReject,'rechazar',b)));host.querySelectorAll('[data-seller-suspend]').forEach(b=>b.addEventListener('click',()=>resolveSellerApplication(b.dataset.sellerSuspend,'suspender',b)));}catch(e){host.innerHTML=`<p class="error-inline">${esc(friendlyError(e))}</p>`;}}
 async function resolveSellerApplication(uid,decision,button){const reason=decision==='rechazar'?prompt('Motivo del rechazo (se informará al solicitante):')||'No cumple los requisitos actuales.':'';if(decision==='rechazar'&&!reason.trim())return;const labels={aprobar:'¿Aprobar este vendedor y habilitar su panel?',rechazar:'¿Rechazar esta solicitud?',suspender:'¿Suspender temporalmente a este vendedor?'};if(!confirm(labels[decision]))return;setBusy(button,true,'Guardando…');try{await callResolveSellerApplication({uid,decision,motivo:reason});toast(decision==='aprobar'?'Vendedor aprobado.':decision==='rechazar'?'Solicitud rechazada.':'Vendedor suspendido.');await loadSellerApplications();}catch(e){toast(friendlyError(e),'error');}finally{setBusy(button,false);}}
 
+
+/* Enlaces globales de interfaz. Se registran una sola vez al iniciar el módulo. */
+function bindEvents(){
+  const on=(id,event,handler)=>{const el=$(id);if(el&&!el.dataset.globalBound){el.addEventListener(event,handler);el.dataset.globalBound='1';}};
+  const click=(id,handler)=>on(id,'click',handler);
+
+  // Navegación principal y menú móvil.
+  document.querySelectorAll('[data-view]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',()=>showView(el.dataset.view));el.dataset.globalBound='1';});
+  click('mobileMenu',()=>{const menu=$('marketplaceSideMenu'),overlay=$('sideMenuOverlay');menu?.classList.add('is-open');if(overlay){overlay.hidden=false;overlay.classList.add('is-open');}menu?.setAttribute('aria-hidden','false');$('mobileMenu')?.setAttribute('aria-expanded','true');});
+  click('closeSideMenu',closeSideMenu);
+  click('sideMenuOverlay',closeSideMenu);
+
+  // Búsqueda, categorías y filtros.
+  const runSearch=()=>{state.search=$('searchInput')?.value.trim()||'';showView('catalogo');renderCatalog();};
+  click('searchBtn',runSearch);
+  on('searchInput','keydown',e=>{if(e.key==='Enter'){e.preventDefault();runSearch();}});
+  on('searchInput','input',()=>{if(state.view==='catalogo'){state.search=$('searchInput').value.trim();renderCatalog();}});
+  click('clearSearch',()=>{if($('searchInput'))$('searchInput').value='';state.search='';if(state.view==='catalogo')renderCatalog();});
+  document.querySelectorAll('[data-category]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',()=>{state.category=el.dataset.category||'todos';document.querySelectorAll('[data-category]').forEach(x=>x.classList.toggle('active',x===el));if($('categoryFilter'))$('categoryFilter').value=state.category;showView('catalogo');renderCatalog();});el.dataset.globalBound='1';});
+  ['categoryFilter','sortProducts','minPrice','maxPrice','inStockOnly'].forEach(id=>on(id,'change',()=>{if(id==='categoryFilter')state.category=$(id).value||'todos';renderCatalog();}));
+  ['minPrice','maxPrice'].forEach(id=>on(id,'input',()=>{if(state.view==='catalogo')renderCatalog();}));
+  click('clearFilters',()=>{if($('categoryFilter'))$('categoryFilter').value='todos';if($('sortProducts'))$('sortProducts').value='recientes';if($('minPrice'))$('minPrice').value='';if($('maxPrice'))$('maxPrice').value='';if($('inStockOnly'))$('inStockOnly').checked=false;state.category='todos';renderCatalog();});
+
+  // Cuenta, notificaciones y carrito.
+  click('accountBtn',()=>state.user?showView('pedidos'):openAuthModal());
+  click('notificationsBtn',showNotifications);
+  click('cartBtn',openCart);
+  click('closeCart',closeCart);
+  click('checkoutBtn',()=>{if(!state.cart.length)return toast('Tu carrito está vacío.','warning');closeCart();openCheckout();});
+  on('cartDrawer','click',e=>{if(e.target===$('cartDrawer'))closeCart();});
+  document.querySelectorAll('[data-close-cart]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',closeCart);el.dataset.globalBound='1';});
+
+  // Controles del carrusel principal.
+  click('heroPrev',()=>{const total=document.querySelectorAll('#heroCarousel [data-slide]').length;if(total)showHeroSlide((state.activeSlide-1+total)%total);});
+  click('heroNext',()=>{const total=document.querySelectorAll('#heroCarousel [data-slide]').length;if(total)showHeroSlide((state.activeSlide+1)%total);});
+  document.querySelectorAll('#heroCarousel [data-slide]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',()=>showHeroSlide(Number(el.dataset.slide)||0));el.dataset.globalBound='1';});
+
+  // Vendedor y publicaciones.
+  click('sellerLoginBtn',()=>openAuthModal('Inicia sesión para administrar tu tienda.'));
+  click('applySellerBtn',saveSellerProfile);
+  click('newProductBtn',()=>openProductForm());
+  click('refreshOrders',()=>{if(state.user)renderOrders();else openAuthModal();});
+  click('refreshOperations',()=>renderOperations());
+  click('refreshSellerApplications',loadSellerApplications);
+  click('refreshTransferPayments',loadTransferPayments);
+  document.addEventListener('refresh-transfer-payments',loadTransferPayments);
+
+  // Pestañas operativas y acciones que sí están implementadas en este archivo.
+  document.querySelectorAll('[data-op-tab]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',()=>{state.opTab=el.dataset.opTab;renderOperations();});el.dataset.globalBound='1';});
+  click('buildPickupRoute',()=>buildPickupRoute($('buildPickupRoute')));
+  click('buildDeliveryRoute',()=>buildDeliveryRoutes($('buildDeliveryRoute')));
+  document.querySelectorAll('[data-warehouse-pickup]').forEach(el=>{if(el.dataset.globalBound)return;el.addEventListener('click',()=>{if(typeof callConfirmWarehousePickup==='function')callConfirmWarehousePickup({pedidoId:el.dataset.warehousePickup}).then(()=>renderOpsData()).catch(e=>toast(friendlyError(e),'error'));else toast('La confirmación de recogida aún no está disponible en este módulo.','warning');});el.dataset.globalBound='1';});
+
+  // Delegación para botones insertados dinámicamente.
+  document.addEventListener('click',e=>{
+    const close=e.target.closest('[data-close-modal]');if(close){closeModal();return;}
+    const approve=e.target.closest('[data-proof-approve]');if(approve){reviewTransferPayment(approve.dataset.proofApprove,true);return;}
+    const reject=e.target.closest('[data-proof-reject]');if(reject){reviewTransferPayment(reject.dataset.proofReject,false);return;}
+  });
+}
+function closeSideMenu(){const menu=$('marketplaceSideMenu'),overlay=$('sideMenuOverlay');menu?.classList.remove('is-open');menu?.setAttribute('aria-hidden','true');if(overlay){overlay.classList.remove('is-open');overlay.hidden=true;}$('mobileMenu')?.setAttribute('aria-expanded','false');}
+function showHeroSlide(index){
+  const slides=[...document.querySelectorAll('#heroCarousel [data-slide]')];if(!slides.length)return;
+  state.activeSlide=(index+slides.length)%slides.length;
+  slides.forEach((el,i)=>{el.classList.toggle('active',i===state.activeSlide);el.setAttribute('aria-current',i===state.activeSlide?'true':'false');});
+}
+
 function startup(){bindEvents();updateCartBadges();const params=new URL(location.href).searchParams;if(params.get('embedded')==='1')document.body.classList.add('marketplace-embedded-admin');const initial=params.get('vista')||'inicio';if(params.get('op'))state.opTab=params.get('op');showView(initial,false);setupSubscriptions();if(params.get('carrito')==='1')setTimeout(openCart,250);if(params.get('checkout')==='1')setTimeout(openCheckout,350);onAuthStateChanged(auth,user=>{state.user=user;subscribeUserData(user);if(user){/* Las compras de Marketplace se liquidan por transferencia bancaria directa. */}else{$('accountLabel').textContent='Ingresar';}});if('serviceWorker'in navigator){/* No reemplazamos el service-worker.js de MOTI GO. El SW de push es independiente. */} }
 startup();
