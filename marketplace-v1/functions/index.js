@@ -150,7 +150,7 @@ export const marketplaceCrearCheckout = onCall({region:REGION,secrets:[MP_CLIENT
   }
   const sellers=[...grouped.keys()];
   const profiles=await Promise.all(sellers.map(id=>db.doc(`marketplacePerfiles/${id}`).get()));
-  const groups=sellers.map((sellerId,i)=>{const profile=profiles[i].data()||{};if(!profiles[i].exists||profile.activo!==true)throw new HttpsError('failed-precondition','Una tienda no está activa en Marketplace.');return {sellerId,sellerName:String(profile.tiendaNombre||profile.nombre||grouped.get(sellerId)[0].vendedorNombre),items:grouped.get(sellerId)};});
+  const groups=sellers.map((sellerId,i)=>{const profile=profiles[i].data()||{};if(!profiles[i].exists||profile.activo!==true||profile.verificadoAdmin!==true||profile.estadoVendedor!=='aprobado')throw new HttpsError('failed-precondition','Una tienda no está aprobada y verificada por el administrador de Marketplace.');return {sellerId,sellerName:String(profile.tiendaNombre||profile.nombre||grouped.get(sellerId)[0].vendedorNombre),items:grouped.get(sellerId)};});
   // Verificar todas las cuentas antes de reservar o crear pedidos.
   for(const g of groups)await sellerToken(g.sellerId);
   const feeByZone=config.tarifasPorZona&&typeof config.tarifasPorZona==='object'?Number(config.tarifasPorZona[`${String(input.municipio||matchedCoverage?.municipio||'').trim()}::${String(input.zona).trim()}`]??config.tarifasPorZona[String(input.zona).trim()]):NaN;
@@ -881,6 +881,58 @@ async function motiProcesarColaListaEspera() {
     }
   }
 }
+
+// ===== Incorporación y autorización de vendedores: SOLO Marketplace =====
+export const marketplaceSolicitarAltaVendedor = onCall({region:REGION}, async request => {
+  const uid = requireAuth(request), d = request.data || {};
+  const nombre = String(d.nombre || '').trim(), telefono = String(d.telefono || '').trim();
+  const tiendaNombre = String(d.tiendaNombre || '').trim(), direccionVendedor = String(d.direccionVendedor || '').trim();
+  if (!nombre || !telefono || !tiendaNombre || !direccionVendedor) throw new HttpsError('invalid-argument','Completa nombre, teléfono, negocio y dirección.');
+  if (nombre.length > 100 || telefono.length > 20 || tiendaNombre.length > 100 || direccionVendedor.length > 240) throw new HttpsError('invalid-argument','Uno de los campos supera la longitud permitida.');
+  const profileRef = db.doc(`marketplacePerfiles/${uid}`), applicationRef = db.doc(`marketplaceSolicitudesVendedor/${uid}`);
+  const [profileSnap, applicationSnap] = await Promise.all([profileRef.get(), applicationRef.get()]);
+  if (profileSnap.exists && profileSnap.data()?.verificadoAdmin === true && profileSnap.data()?.activo === true && profileSnap.data()?.estadoVendedor === 'aprobado') throw new HttpsError('already-exists','Tu negocio ya está autorizado para vender.');
+  if (applicationSnap.exists && ['pendiente','en_revision'].includes(applicationSnap.data()?.estado)) throw new HttpsError('already-exists','Ya tienes una solicitud pendiente de revisión.');
+  const payload = {uid,nombre,telefono,tiendaNombre,email:String(request.auth.token.email||''),metodoAbastecimiento:['recoleccion_motigo','entrega_vendedor'].includes(d.metodoAbastecimiento)?d.metodoAbastecimiento:'recoleccion_motigo',direccionVendedor,zonaVendedor:String(d.zonaVendedor||'').trim().slice(0,100),latitud:Number.isFinite(Number(d.latitud))?Number(d.latitud):null,longitud:Number.isFinite(Number(d.longitud))?Number(d.longitud):null,estado:'pendiente',creadoEn:applicationSnap.exists?(applicationSnap.data().creadoEn||FieldValue.serverTimestamp()):FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()};
+  await applicationRef.set(payload,{merge:true});
+  await profileRef.set({uid,nombre,email:payload.email,telefono,tiendaNombre,metodoAbastecimiento:payload.metodoAbastecimiento,direccionVendedor,zonaVendedor:payload.zonaVendedor,latitud:payload.latitud,longitud:payload.longitud,rol:'vendedor',activo:false,verificadoAdmin:false,estadoVendedor:'pendiente',estadoSolicitud:'pendiente',actualizadoEn:FieldValue.serverTimestamp(),...(profileSnap.exists?{}:{creadoEn:FieldValue.serverTimestamp()})},{merge:true});
+  const admins = await db.collection('marketplaceRoles').where('rol','==','admin').where('activo','==',true).get();
+  for (const admin of admins.docs) await addNotification(admin.id,'Nueva solicitud de vendedor',`${tiendaNombre} solicitó incorporarse a MOTI GO Marketplace.`,{tipo:'solicitud_vendedor',vendedorId:uid});
+  return {ok:true,estado:'pendiente'};
+});
+
+export const marketplaceListarSolicitudesVendedor = onCall({region:REGION}, async request => {
+  const uid = requireAuth(request); await requireRole(uid,['admin']);
+  const [apps, profiles] = await Promise.all([db.collection('marketplaceSolicitudesVendedor').limit(300).get(),db.collection('marketplacePerfiles').limit(300).get()]);
+  const map = new Map();
+  for (const d of profiles.docs) { const p=d.data(); if(p.verificadoAdmin!==true && (p.activo===true || p.estadoVendedor==='pendiente')) map.set(d.id,{uid:d.id,...p,estadoVendedor:p.estadoVendedor||'requiere_revision_legacy',legacy:true}); }
+  for (const d of apps.docs) { const a=d.data(),p=profiles.docs.find(x=>x.id===d.id)?.data()||{}; map.set(d.id,{...p,...a,uid:d.id,estadoVendedor:p.estadoVendedor||a.estado||'pendiente',legacy:false}); }
+  return {applications:[...map.values()].filter(a=>a.estadoVendedor!=='rechazada'&&a.estadoVendedor!=='suspendida').sort((a,b)=>{const ta=a.actualizadoEn?.toMillis?.()||0,tb=b.actualizadoEn?.toMillis?.()||0;return tb-ta;})};
+});
+
+export const marketplaceResolverSolicitudVendedor = onCall({region:REGION}, async request => {
+  const adminUid=requireAuth(request); await requireRole(adminUid,['admin']);
+  const uid=String(request.data?.uid||'').trim(),decision=String(request.data?.decision||''),motivo=String(request.data?.motivo||'').trim();
+  if(!uid||uid===adminUid||!['aprobar','rechazar','suspender'].includes(decision)) throw new HttpsError('invalid-argument','Solicitud o decisión inválida.');
+  const profileRef=db.doc(`marketplacePerfiles/${uid}`),appRef=db.doc(`marketplaceSolicitudesVendedor/${uid}`);
+  const [ps,as]=await Promise.all([profileRef.get(),appRef.get()]); if(!ps.exists&&!as.exists)throw new HttpsError('not-found','No se encontró la solicitud del vendedor.');
+  const now=FieldValue.serverTimestamp();
+  if(decision==='aprobar'){
+    const source={...(as.exists?as.data():{}),...(ps.exists?ps.data():{})};
+    await profileRef.set({uid,nombre:source.nombre||'',email:source.email||'',telefono:source.telefono||'',tiendaNombre:source.tiendaNombre||'',metodoAbastecimiento:source.metodoAbastecimiento||'recoleccion_motigo',direccionVendedor:source.direccionVendedor||'',zonaVendedor:source.zonaVendedor||'',latitud:source.latitud??null,longitud:source.longitud??null,rol:'vendedor',activo:true,verificadoAdmin:true,estadoVendedor:'aprobado',aprobadoPor:adminUid,aprobadoEn:now,actualizadoEn:now},{merge:true});
+    await db.doc(`marketplaceRoles/${uid}`).set({rol:'vendedor',activo:true,actualizadoEn:now},{merge:true});
+    if(as.exists)await appRef.set({estado:'aprobada',resueltaPor:adminUid,resueltaEn:now,actualizadoEn:now},{merge:true});
+    await addNotification(uid,'Solicitud aprobada','Tu negocio fue autorizado. Ya puedes acceder al panel de vendedor de MOTI GO Marketplace.',{tipo:'vendedor_aprobado'});
+  } else if(decision==='rechazar') {
+    await profileRef.set({activo:false,verificadoAdmin:false,estadoVendedor:'rechazada',motivoRechazo:motivo,actualizadoEn:now},{merge:true});
+    await appRef.set({estado:'rechazada',motivo,resueltaPor:adminUid,resueltaEn:now,actualizadoEn:now},{merge:true});
+    await addNotification(uid,'Solicitud no aprobada',motivo||'Tu solicitud de incorporación no fue aprobada.',{tipo:'vendedor_rechazado'});
+  } else {
+    await profileRef.set({activo:false,estadoVendedor:'suspendida',suspendidoPor:adminUid,suspendidoEn:now,actualizadoEn:now},{merge:true});
+    await addNotification(uid,'Cuenta de vendedor suspendida','Tu panel de vendedor fue suspendido temporalmente. Contacta al administrador de Marketplace.',{tipo:'vendedor_suspendido'});
+  }
+  return {ok:true,decision};
+});
 
 // Aceptación segura y única para pedidos normales y de lista de espera.
 // Se ejecuta en servidor para evitar que reglas de cliente bloqueen una
