@@ -206,6 +206,11 @@ const informacionVistas = {
     operadores: {
         titulo: "Operadores",
         subtitulo: "Cuentas administrativas"
+    },
+
+    marketplace: {
+        titulo: "Marketplace",
+        subtitulo: "Administración independiente del Marketplace"
     }
 
 };
@@ -602,19 +607,7 @@ botonesMenu.forEach(boton => {
    MARKETPLACE
 ========================================================= */
 
-if (btnMarketplace) {
-
-    btnMarketplace.addEventListener(
-        "click",
-        () => {
-
-            window.location.href =
-                "../marketplace-v1/index.html?vista=operacion";
-
-        }
-    );
-
-}
+/* Marketplace se abre como una vista interna del panel administrativo. */
 
 
 /* =========================================================
