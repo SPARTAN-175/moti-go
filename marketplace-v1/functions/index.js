@@ -71,7 +71,7 @@ async function liberarReservaMarketplace(orderRef, pagoEstado='expirado', motivo
   });
 }
 
-async function getOperationConfig(){const snap=await db.doc('marketplaceConfig/operacion').get();if(!snap.exists||snap.data()?.configurado!==true)throw new HttpsError('failed-precondition','El administrador debe configurar primero cobertura, tarifas y comisión en Operación Marketplace.');return snap.data();}
+async function getOperationConfig(){const snap=await db.doc('marketplaceConfig/operacion').get();if(!snap.exists||snap.data()?.configurado!==true)throw new HttpsError('failed-precondition','El administrador debe configurar primero cobertura y tarifas de entrega en Operación Marketplace.');return snap.data();}
 function deliveryWindow(config,zone,municipality=''){const minDays=Math.max(1,Number(config.plazoMinDias)||1);const normalized=String(zone||'').trim().toLowerCase();const normalizedMunicipality=String(municipality||'').trim().toLowerCase();const coverage=(config.zonasCobertura||[]).find(z=>String(z.localidad||z.nombre||'').trim().toLowerCase()===normalized&&z.activa!==false&&(!normalizedMunicipality||String(z.municipio||'Ostuacán').trim().toLowerCase()===normalizedMunicipality));const extended=(config.zonasExtendidas||[]).map(z=>String(z).trim().toLowerCase());const isRemote=coverage?.tipo==='comunidad'||extended.includes(normalized)||normalized.includes('comunidad')||normalized.includes('alejada')||normalized.includes('rural');const fallback=isRemote?Number(config.plazoMaxDiasComunidad)||4:Number(config.plazoMaxDiasCabecera)||3;const maxDays=Math.max(minDays,Number(coverage?.plazoMaxDias)||fallback);const now=new Date();return {desde:addDays(now,minDays),hasta:addDays(now,maxDays)};}
 function requireHttpsUrl(url){try{const u=new URL(url);if(u.protocol!=='https:')throw new Error();return u.toString();}catch{throw new HttpsError('failed-precondition','Configura MARKETPLACE_BASE_URL con una URL HTTPS válida.');}}
 
@@ -1157,3 +1157,136 @@ export const motiGoListaEsperaVigilarExpiraciones = onSchedule(
     await motiProcesarColaListaEspera();
   }
 );
+
+// =============================================================
+// COMPRAS MARKETPLACE POR TRANSFERENCIA BANCARIA DIRECTA
+// Cada tienda recibe su pedido individual. El envío asignado a
+// cada tienda queda como deuda del vendedor con MOTI GO.
+// =============================================================
+export const marketplaceCrearPedidosTransferencia = onCall({region:REGION}, async request => {
+  const uid=requireAuth(request), input=request.data||{}, rows=Array.isArray(input.items)?input.items:[];
+  if(!rows.length||rows.length>50) throw new HttpsError('invalid-argument','El carrito está vacío o contiene demasiados artículos.');
+  if(!['domicilio','almacen'].includes(input.modoEntrega)) throw new HttpsError('invalid-argument','Modalidad de entrega inválida.');
+  if(!String(input.nombreRecibe||'').trim()||!String(input.telefono||'').trim()) throw new HttpsError('invalid-argument','Faltan el nombre o teléfono de contacto.');
+  if(input.modoEntrega==='domicilio'&&(!String(input.direccion||'').trim()||!String(input.zona||'').trim()||!String(input.codigoPostal||'').trim())) throw new HttpsError('invalid-argument','Completa dirección, localidad y código postal.');
+  const config=await getOperationConfig(); let coverage=null;
+  if(input.modoEntrega==='domicilio'){
+    const zone=String(input.zona).trim().toLowerCase(),cp=String(input.codigoPostal).trim(),municipality=String(input.municipio||'').trim().toLowerCase();
+    const structured=Array.isArray(config.zonasCobertura)&&config.zonasCobertura.length?config.zonasCobertura.filter(z=>z.activa!==false):null;
+    if(structured){coverage=structured.find(z=>String(z.localidad||z.nombre||'').trim().toLowerCase()===zone&&String(z.codigoPostal||'').trim()===cp&&(!municipality||String(z.municipio||'Ostuacán').trim().toLowerCase()===municipality));if(!coverage)throw new HttpsError('failed-precondition','La localidad y el código postal no coinciden con una zona de cobertura activa.');}
+    else {const allowed=(config.zonasPermitidas||[]).map(x=>String(x).trim().toLowerCase());if(!allowed.includes(zone))throw new HttpsError('failed-precondition','La localidad no está habilitada para entregas.');}
+  }
+  const grouped=new Map(), seen=new Set();
+  for(const row of rows){
+    const productId=String(row.productoId||''),qty=Number(row.cantidad);
+    const cartKey=`${productId}__${row.varianteIndex===null||row.varianteIndex===undefined?'base':Number(row.varianteIndex)}`;if(!productId||seen.has(cartKey)||!Number.isInteger(qty)||qty<1||qty>100) throw new HttpsError('invalid-argument','Producto o cantidad inválida; no repitas la misma variante.');
+    seen.add(cartKey);const snap=await db.doc(`marketplaceProductos/${productId}`).get();
+    if(!snap.exists)throw new HttpsError('not-found','Uno de los productos ya no existe.');
+    const p=snap.data(),sellerId=String(p.vendedorId||p.propietarioId||'');
+    if(p.activo!==true||!sellerId||sellerId===uid)throw new HttpsError('failed-precondition',`El producto ${p.nombre||''} no está disponible para esta compra.`);
+    const price=Number(p.precio);if(!Number.isFinite(price)||price<0)throw new HttpsError('failed-precondition',`El precio de ${p.nombre||'un producto'} no es válido.`);
+    const variantIndex=row.varianteIndex===null||row.varianteIndex===undefined?null:Number(row.varianteIndex);let variantName='';if(Array.isArray(p.variantes)&&p.variantes.length){if(!Number.isInteger(variantIndex)||variantIndex<0||variantIndex>=p.variantes.length)throw new HttpsError('invalid-argument',`Selecciona una variante para ${p.nombre}.`);const v=p.variantes[variantIndex];if(Number(v.stock||0)-Number(v.reservado||0)<qty)throw new HttpsError('failed-precondition',`No hay existencias suficientes de ${v.nombre||'la variante'} de ${p.nombre}.`);variantName=String(v.nombre||[v.talla,v.color].filter(Boolean).join(' · '));}else if(variantIndex!==null)throw new HttpsError('invalid-argument','La variante seleccionada ya no existe.');const item={productoId:productId,varianteIndex,varianteNombre:variantName,nombre:String(p.nombre||'Producto'),precioSnapshot:money(price),cantidad:qty,imagenes:Array.isArray(p.imagenes)?p.imagenes.slice(0,8):[p.imagenUrl].filter(Boolean),vendedorId:sellerId,vendedorNombre:String(p.vendedorNombre||p.tiendaNombre||'Vendedor local')};
+    if(!grouped.has(sellerId))grouped.set(sellerId,[]);grouped.get(sellerId).push(item);
+  }
+  const sellerIds=[...grouped.keys()];
+  const [profiles,bankAccounts,sellerRoles]=await Promise.all([
+    Promise.all(sellerIds.map(id=>db.doc(`marketplacePerfiles/${id}`).get())),
+    Promise.all(sellerIds.map(id=>db.doc(`marketplaceCuentasBancarias/${id}`).get())),
+    Promise.all(sellerIds.map(id=>db.doc(`marketplaceRoles/${id}`).get()))
+  ]);
+  const groups=sellerIds.map((sellerId,i)=>{
+    const profile=profiles[i].data()||{},bank=bankAccounts[i].data()||{};
+    if(!profiles[i].exists||profile.activo!==true||profile.verificadoAdmin!==true||profile.estadoVendedor!=='aprobado'||!sellerRoles[i].exists||sellerRoles[i].data()?.rol!=='vendedor'||sellerRoles[i].data()?.activo!==true)throw new HttpsError('failed-precondition','Una tienda no está aprobada para vender.');
+    if(!bankAccounts[i].exists||bank.activa!==true||!bank.banco||!bank.titular||!bank.cuenta)throw new HttpsError('failed-precondition',`La tienda ${profile.tiendaNombre||profile.nombre||sellerId} todavía no configuró su cuenta bancaria.`);
+    return {sellerId,sellerName:String(profile.tiendaNombre||profile.nombre||grouped.get(sellerId)[0].vendedorNombre),items:grouped.get(sellerId),bank:{banco:String(bank.banco),titular:String(bank.titular),cuenta:String(bank.cuenta),tipo:String(bank.tipo||'CLABE'),referencia:String(bank.referencia||'')}};
+  });
+  const totalDelivery=input.modoEntrega==='domicilio'?(()=>{const key=`${String(input.municipio||coverage?.municipio||'').trim()}::${String(input.zona||'').trim()}`;const exact=Number(config.tarifasPorZona?.[key]??config.tarifasPorZona?.[String(input.zona||'').trim()]);return Number.isFinite(exact)?exact:Number(config.tarifaEntregaBase);})():0;
+  if(!Number.isFinite(totalDelivery)||totalDelivery<0)throw new HttpsError('failed-precondition','No hay tarifa de entrega configurada para esta localidad.');
+  const totalCents=Math.round(totalDelivery*100),baseShare=Math.floor(totalCents/groups.length),remainder=totalCents-baseShare*groups.length;
+  const effectiveZone=input.modoEntrega==='almacen'?'Almacén central':String(input.zona).trim(),effectiveMunicipality=input.modoEntrega==='almacen'?'':String(coverage?.municipio||input.municipio||'').trim();
+  const win=deliveryWindow(config,effectiveZone,effectiveMunicipality);
+  const orderRefs=groups.map(()=>db.collection('marketplacePedidos').doc()),requestRefs=groups.map(()=>db.collection('marketplaceSolicitudesTienda').doc());
+  const productRefs=[...new Set(groups.flatMap(g=>g.items.map(i=>i.productoId)))].map(id=>db.doc(`marketplaceProductos/${id}`));
+  await db.runTransaction(async tx=>{
+    const snaps=[];for(const ref of productRefs)snaps.push(await tx.get(ref));
+    const byId=new Map(productRefs.map((ref,i)=>[ref.id,snaps[i]]));
+    const updates=new Map();for(const g of groups)for(const item of g.items){const snap=byId.get(item.productoId);if(!snap?.exists)throw new HttpsError('not-found',`El producto ${item.nombre} ya no existe.`);const p=snap.data();if(p.activo!==true||Number(p.stock??p.existencia??0)-Number(p.reservado||0)<item.cantidad)throw new HttpsError('aborted',`La existencia de ${item.nombre} cambió. Actualiza tu carrito.`);if(!updates.has(item.productoId))updates.set(item.productoId,{ref:db.doc(`marketplaceProductos/${item.productoId}`),data:p,qty:0,variants:{}});const u=updates.get(item.productoId);u.qty+=item.cantidad;if(item.varianteIndex!==null){const v=(p.variantes||[])[item.varianteIndex];if(!v)throw new HttpsError('aborted',`La variante ${item.varianteNombre} ya no existe.`);u.variants[item.varianteIndex]=(u.variants[item.varianteIndex]||0)+item.cantidad;}}for(const u of updates.values()){if(Number(u.data.stock??u.data.existencia??0)-Number(u.data.reservado||0)<u.qty)throw new HttpsError('aborted','La existencia total de uno de los productos cambió.');for(const [idx,qty] of Object.entries(u.variants)){const v=(u.data.variantes||[])[Number(idx)];if(Number(v.stock||0)-Number(v.reservado||0)<qty)throw new HttpsError('aborted',`La variante ${v.nombre||''} ya no tiene existencia suficiente.`);}const patch={reservado:FieldValue.increment(u.qty),actualizadoEn:FieldValue.serverTimestamp()};if(Object.keys(u.variants).length){const variants=[...(u.data.variantes||[])];for(const [idx,qty] of Object.entries(u.variants))variants[Number(idx)]={...variants[Number(idx)],reservado:Number(variants[Number(idx)].reservado||0)+qty};patch.variantes=variants;}tx.update(u.ref,patch);}
+    groups.forEach((g,i)=>{
+      const subtotal=money(g.items.reduce((sum,x)=>sum+x.precioSnapshot*x.cantidad,0)),share=money((baseShare+(i===groups.length-1?remainder:0))/100),total=money(subtotal+share),orderRef=orderRefs[i],requestRef=requestRefs[i];
+      const order={folio:`MPT-${Date.now().toString().slice(-7)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,tipoPago:'transferencia',clienteId:uid,clienteEmail:String(request.auth.token.email||''),vendedorId:g.sellerId,vendedorIds:[g.sellerId],vendedorNombre:g.sellerName,items:g.items,subtotal,envioMonto:share,total,moneda:'MXN',modoEntrega:input.modoEntrega,nombreRecibe:String(input.nombreRecibe).trim(),telefono:String(input.telefono).trim(),direccion:String(input.direccion||'').trim(),referencias:String(input.referencias||'').trim(),zona:effectiveZone,municipio:effectiveMunicipality,codigoPostal:String(input.codigoPostal||'').trim(),destinoLat:input.destinoLat!==null&&input.destinoLat!==undefined&&Number.isFinite(Number(input.destinoLat))?Number(input.destinoLat):null,destinoLng:input.destinoLng!==null&&input.destinoLng!==undefined&&Number.isFinite(Number(input.destinoLng))?Number(input.destinoLng):null,notas:String(input.notas||'').trim().slice(0,500),cuentaTransferencia:g.bank,estado:'esperando_vendedores',pagoEstado:'pendiente_confirmacion',reservaActiva:true,fechaEstimadaDesde:Timestamp.fromDate(win.desde),fechaEstimadaHasta:Timestamp.fromDate(win.hasta),creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()};
+      const profileForSeller=profiles[sellerIds.indexOf(g.sellerId)].data()||{};const requestDoc={pedidoId:orderRef.id,folio:order.folio,vendedorId:g.sellerId,vendedorNombre:g.sellerName,clienteId:uid,nombreRecibe:order.nombreRecibe,direccionVendedor:String(profileForSeller.direccionVendedor||''),zonaVendedor:String(profileForSeller.zonaVendedor||'Cabecera municipal'),latitud:profileForSeller.latitud??null,longitud:profileForSeller.longitud??null,productosResumen:g.items.map(x=>`${x.nombre} × ${x.cantidad}`).join(', '),items:g.items,estado:'pendiente_confirmacion',pagoEstado:'pendiente_confirmacion',metodoAbastecimiento:profileForSeller.metodoAbastecimiento||'recoleccion_motigo',fechaEstimadaDesde:order.fechaEstimadaDesde,fechaEstimadaHasta:order.fechaEstimadaHasta,creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()};
+      tx.create(orderRef,order);tx.create(requestRef,requestDoc);
+    });
+  });
+  await Promise.all(groups.map((g,i)=>addNotification(g.sellerId,'Nueva solicitud de compra',`Recibiste el pedido ${orderRefs[i].id}. Espera la confirmación del pago antes de preparar los productos.`,{pedidoId:orderRefs[i].id,tipo:'pedido_transferencia'}).catch(()=>{})));
+  return {ok:true,totalPedidos:orderRefs.length,pedidos:orderRefs.map((ref,i)=>({pedidoId:ref.id,vendedorId:groups[i].sellerId,folio:`Pedido ${i+1}`})),totalProductos:money(groups.reduce((sum,g)=>sum+g.items.reduce((n,x)=>n+x.precioSnapshot*x.cantidad,0),0)),envioTotal:money(totalDelivery)};
+});
+
+export const marketplaceVendedorConfirmarDisponibilidad = onCall({region:REGION},async request=>{
+  const uid=requireAuth(request);await requireRole(uid,['vendedor']);const solicitudId=String(request.data?.solicitudId||''),accion=String(request.data?.accion||''),motivo=String(request.data?.motivo||'').trim();
+  if(!solicitudId||!['confirmar','rechazar'].includes(accion))throw new HttpsError('invalid-argument','Solicitud o acción inválida.');if(accion==='rechazar'&&!motivo)throw new HttpsError('invalid-argument','Escribe el motivo por el que no puedes surtir el pedido.');
+  const reqRef=db.doc(`marketplaceSolicitudesTienda/${solicitudId}`),reqSnap=await reqRef.get();if(!reqSnap.exists||reqSnap.data().vendedorId!==uid)throw new HttpsError('not-found','No se encontró tu solicitud de compra.');
+  const reqData=reqSnap.data(),orderRef=db.doc(`marketplacePedidos/${reqData.pedidoId}`);
+  await db.runTransaction(async tx=>{
+    const rs=await tx.get(reqRef),os=await tx.get(orderRef);if(!rs.exists||!os.exists)throw new HttpsError('not-found','No se encontró la solicitud o el pedido.');const r=rs.data(),o=os.data();
+    if(r.vendedorId!==uid||r.estado!=='pendiente_confirmacion'||o.pagoEstado!=='pendiente_confirmacion')throw new HttpsError('failed-precondition','La solicitud ya fue procesada o no está pendiente de confirmación.');
+    if(accion==='confirmar'){
+      tx.update(reqRef,{estado:'pendiente_pago',pagoEstado:'pendiente',disponibilidadConfirmadaPor:uid,disponibilidadConfirmadaEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+      tx.update(orderRef,{estado:'pendiente_pago',pagoEstado:'pendiente',disponibilidadConfirmadaEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+    }else{
+      const items=Array.isArray(o.items)?o.items:[],productIds=[...new Set(items.map(i=>i.productoId))],refs=productIds.map(id=>db.doc(`marketplaceProductos/${id}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));
+      const totals=new Map();for(const item of items){if(!totals.has(item.productoId))totals.set(item.productoId,{qty:0,variants:{}});const t=totals.get(item.productoId);t.qty+=Number(item.cantidad||0);if(item.varianteIndex!==null&&item.varianteIndex!==undefined)t.variants[item.varianteIndex]=(t.variants[item.varianteIndex]||0)+Number(item.cantidad||0);}
+      totals.forEach((t,id)=>{const idx=refs.findIndex(ref=>ref.id===id),snap=snaps[idx];if(!snap.exists)return;const d=snap.data(),patch={reservado:Math.max(0,Number(d.reservado||0)-t.qty),actualizadoEn:FieldValue.serverTimestamp()};if(Object.keys(t.variants).length){const variants=[...(d.variantes||[])];for(const [variantIndex,qty] of Object.entries(t.variants)){const v=variants[Number(variantIndex)];if(v)variants[Number(variantIndex)]={...v,reservado:Math.max(0,Number(v.reservado||0)-qty)};}patch.variantes=variants;}tx.update(refs[idx],patch);});
+      tx.update(reqRef,{estado:'cancelado',pagoEstado:'cancelado',motivoRechazoVendedor:motivo,rechazadoPorVendedor:uid,rechazadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+      tx.update(orderRef,{estado:'cancelado',pagoEstado:'cancelado',reservaActiva:false,reservaLiberadaEn:FieldValue.serverTimestamp(),motivoCancelacion:motivo,actualizadoEn:FieldValue.serverTimestamp()});
+    }
+  });
+  const o=(await orderRef.get()).data();await addNotification(o.clienteId,accion==='confirmar'?'Tienda confirmó tu pedido':'Tienda no puede surtir tu pedido',accion==='confirmar'?`El vendedor confirmó disponibilidad del pedido ${o.folio}. Ya puedes realizar la transferencia.`:`El vendedor no puede surtir el pedido ${o.folio}: ${motivo}`,{pedidoId:o.pedidoId||reqData.pedidoId,tipo:'disponibilidad'});
+  return {ok:true,estado:accion==='confirmar'?'pendiente_pago':'cancelado'};
+});
+
+export const marketplaceEnviarComprobanteTransferencia = onCall({region:REGION},async request=>{
+  const uid=requireAuth(request),pedidoId=String(request.data?.pedidoId||''),path=String(request.data?.archivoPath||''),url=String(request.data?.archivoUrl||'');
+  if(!pedidoId||!path.startsWith(`marketplace-comprobantes/${uid}/${pedidoId}/`)||!url)throw new HttpsError('invalid-argument','El comprobante no corresponde a este pedido.');
+  const ref=db.doc(`marketplacePedidos/${pedidoId}`),snap=await ref.get();if(!snap.exists||snap.data().clienteId!==uid)throw new HttpsError('not-found','No se encontró el pedido.');
+  const order=snap.data();if(!['pendiente','rechazado'].includes(order.pagoEstado))throw new HttpsError('failed-precondition','Este pedido ya tiene un comprobante en revisión o un pago confirmado.');
+  await ref.update({pagoEstado:'en_revision',estado:'pago_en_revision',comprobantePath:path,comprobanteUrl:url,comprobanteNombre:String(request.data?.archivoNombre||'comprobante').slice(0,120),comprobanteTipo:String(request.data?.archivoTipo||''),comprobanteEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+  await addNotification(order.vendedorId,'Comprobante enviado',`El cliente envió el comprobante del pedido ${order.folio||pedidoId}. La preparación espera la verificación administrativa.`,{pedidoId,tipo:'comprobante'});
+  return {ok:true,pagoEstado:'en_revision'};
+});
+
+export const marketplaceResolverPagoTransferencia = onCall({region:REGION},async request=>{
+  const uid=requireAuth(request);await requireRole(uid,['admin']);const pedidoId=String(request.data?.pedidoId||''),accion=String(request.data?.accion||''),motivo=String(request.data?.motivo||'').trim();
+  if(!pedidoId||!['aprobar','rechazar'].includes(accion))throw new HttpsError('invalid-argument','Acción de verificación inválida.');if(accion==='rechazar'&&!motivo)throw new HttpsError('invalid-argument','Escribe el motivo del rechazo.');
+  const orderRef=db.doc(`marketplacePedidos/${pedidoId}`),debtRef=db.doc(`marketplaceDeudasVendedor/${pedidoId}`);
+  const result=await db.runTransaction(async tx=>{
+    const orderSnap=await tx.get(orderRef);if(!orderSnap.exists)throw new HttpsError('not-found','Pedido no encontrado.');const o=orderSnap.data();
+    if(o.pagoEstado==='aprobado')return {already:true};if(o.pagoEstado!=='en_revision')throw new HttpsError('failed-precondition','El pedido no tiene un comprobante pendiente de revisión.');
+    const reqSnap=await db.collection('marketplaceSolicitudesTienda').where('pedidoId','==',pedidoId).limit(1).get();if(reqSnap.empty)throw new HttpsError('failed-precondition','No se encontró la solicitud de preparación vinculada a este pedido.');
+    if(accion==='aprobar'){
+      const items=Array.isArray(o.items)?o.items:[],refs=items.map(i=>db.doc(`marketplaceProductos/${i.productoId}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));
+      items.forEach((item,i)=>{const p=snaps[i];if(!p.exists)throw new HttpsError('failed-precondition',`Falta el producto ${item.nombre}.`);const d=p.data();if(Number(d.stock??d.existencia??0)<Number(item.cantidad)||Number(d.reservado||0)<Number(item.cantidad))throw new HttpsError('failed-precondition',`No se puede confirmar inventario de ${item.nombre}.`);});
+      const consumed=new Map();items.forEach(item=>{if(!consumed.has(item.productoId))consumed.set(item.productoId,{qty:0,variants:{}});const c=consumed.get(item.productoId);c.qty+=Number(item.cantidad||0);if(item.varianteIndex!==null&&item.varianteIndex!==undefined)c.variants[item.varianteIndex]=(c.variants[item.varianteIndex]||0)+Number(item.cantidad||0);});consumed.forEach((c,productId)=>{const index=refs.findIndex(ref=>ref.id===productId),d=snaps[index].data(),nextStock=Math.max(0,Number(d.stock??d.existencia??0)-c.qty),patch={stock:nextStock,existencia:nextStock,reservado:Math.max(0,Number(d.reservado||0)-c.qty),actualizadoEn:FieldValue.serverTimestamp()};if(Object.keys(c.variants).length){const variants=[...(d.variantes||[])];for(const [idx,qty] of Object.entries(c.variants)){const v=variants[Number(idx)];if(!v)throw new HttpsError('failed-precondition','Una variante del pedido ya no existe.');variants[Number(idx)]={...v,stock:Math.max(0,Number(v.stock||0)-qty),reservado:Math.max(0,Number(v.reservado||0)-qty)};}patch.variantes=variants;}tx.update(refs[index],patch);});
+      tx.update(orderRef,{pagoEstado:'aprobado',estado:'esperando_vendedores',pagoVerificadoPor:uid,pagoVerificadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+      if(!reqSnap.empty)tx.update(reqSnap.docs[0].ref,{pagoEstado:'aprobado',estado:'pendiente_preparacion',pagoVerificadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
+      if(Number(o.envioMonto||0)>0)tx.set(debtRef,{pedidoId,vendedorId:o.vendedorId,vendedorNombre:o.vendedorNombre,clienteId:o.clienteId,folio:o.folio,monto:o.envioMonto||0,concepto:'Servicio de entrega Marketplace',estado:'pendiente',creadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()},{merge:true});
+    }else{
+      // Se conserva la reserva mientras el cliente corrige el comprobante.
+      tx.update(orderRef,{pagoEstado:'rechazado',estado:'pendiente_pago',motivoRechazo:motivo,actualizadoEn:FieldValue.serverTimestamp()});
+      if(!reqSnap.empty)tx.update(reqSnap.docs[0].ref,{pagoEstado:'rechazado',estado:'pago_rechazado',motivoRechazo:motivo,actualizadoEn:FieldValue.serverTimestamp()});
+    }
+    return {already:false};
+  });
+  const order=(await orderRef.get()).data();if(!result.already)await addNotification(order.clienteId,accion==='aprobar'?'Pago confirmado':'Comprobante rechazado',accion==='aprobar'?`Tu transferencia del pedido ${order.folio||pedidoId} fue confirmada.`:`El comprobante del pedido ${order.folio||pedidoId} fue rechazado: ${motivo}`,{pedidoId,tipo:'pago_transferencia'});
+  if(accion==='aprobar'&&!result.already)await addNotification(order.vendedorId,'Pedido pagado y confirmado',`El pedido ${order.folio||pedidoId} ya puede prepararse. El envío de ${money(order.envioMonto||0)} quedó registrado como deuda con MOTI GO.`,{pedidoId,tipo:'deuda_envio'});
+  return {ok:true,already:result.already,pagoEstado:accion==='aprobar'?'aprobado':'rechazado'};
+});
+
+// Registra una liquidación completa de las deudas pendientes de un vendedor.
+export const marketplaceRegistrarLiquidacionVendedor = onCall({region:REGION},async request=>{
+  const uid=requireAuth(request);await requireRole(uid,['admin']);const vendedorId=String(request.data?.vendedorId||''),ids=Array.isArray(request.data?.deudaIds)?request.data.deudaIds.map(String):[],referencia=String(request.data?.referencia||'').trim();
+  if(!vendedorId||!ids.length||ids.length>200||!referencia)throw new HttpsError('invalid-argument','Faltan datos para registrar la liquidación.');
+  const liquidacionRef=db.collection('marketplaceLiquidacionesVendedor').doc();let total=0;
+  await db.runTransaction(async tx=>{const refs=ids.map(id=>db.doc(`marketplaceDeudasVendedor/${id}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));const selected=[];snaps.forEach((snap,i)=>{if(!snap.exists)throw new HttpsError('not-found','Una deuda seleccionada ya no existe.');const d=snap.data();if(d.vendedorId!==vendedorId||d.estado!=='pendiente')throw new HttpsError('failed-precondition','Una deuda ya fue liquidada o pertenece a otro vendedor.');selected.push({ref:refs[i],data:d});});total=money(selected.reduce((sum,x)=>sum+Number(x.data.monto||0),0));for(const x of selected)tx.update(x.ref,{estado:'liquidada',liquidacionId:liquidacionRef.id,liquidadaPor:uid,liquidadaEn:FieldValue.serverTimestamp(),referenciaLiquidacion:referencia,actualizadoEn:FieldValue.serverTimestamp()});tx.create(liquidacionRef,{vendedorId,vendedorNombre:selected[0]?.data.vendedorNombre||vendedorId,deudaIds:ids,total,referencia,registradaPor:uid,estado:'registrada',creadoEn:FieldValue.serverTimestamp()});});
+  await addNotification(vendedorId,'Liquidación registrada',`MOTI GO registró la liquidación de ${money(total)} correspondiente a tus servicios de entrega.`,{liquidacionId:liquidacionRef.id,tipo:'liquidacion'});return {ok:true,liquidacionId:liquidacionRef.id,total};
+});
