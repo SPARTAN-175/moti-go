@@ -1119,6 +1119,7 @@ service cloud.firestore {
     // =========================================================
     // MOTI GO MARKETPLACE
     // Permisos separados de Mandaditos.
+    // Los vendedores solo pueden operar después de aprobación administrativa.
     // =========================================================
 
     function marketplaceRole(roles) {
@@ -1132,13 +1133,30 @@ service cloud.firestore {
       return isAdmin() || marketplaceRole(['admin', 'almacen']);
     }
 
+    function marketplaceSellerApproved() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/marketplacePerfiles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/marketplacePerfiles/$(request.auth.uid)).data.activo == true
+        && get(/databases/$(database)/documents/marketplacePerfiles/$(request.auth.uid)).data.verificadoAdmin == true
+        && get(/databases/$(database)/documents/marketplacePerfiles/$(request.auth.uid)).data.estadoVendedor == 'aprobado'
+        && marketplaceRole(['vendedor']);
+    }
+
     match /marketplaceRoles/{uid} {
       allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      // Los roles solo los asigna el administrador. Las altas de vendedores
+      // se resuelven mediante Cloud Functions con Admin SDK.
       allow create, update, delete: if isAdmin();
     }
 
     match /marketplaceConfig/{configId} {
       allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /marketplaceSolicitudesVendedor/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      // Crear, aprobar, rechazar y suspender se hace en Cloud Functions.
       allow create, update, delete: if isAdmin();
     }
 
@@ -1150,7 +1168,7 @@ service cloud.firestore {
         || (marketplaceRole(['almacen'])
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['estado', 'recibidoPor', 'recibidoEn', 'actualizadoEn']))
-        || (signedIn()
+        || (marketplaceSellerApproved()
           && resource.data.vendedorId == request.auth.uid
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['estado', 'preparadoEn', 'actualizadoEn'])
@@ -1189,10 +1207,9 @@ service cloud.firestore {
 
     match /marketplacePerfiles/{uid} {
       allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
-      allow create, update: if signedIn()
-        && request.auth.uid == uid
-        && request.resource.data.uid == uid;
-      allow delete: if isAdmin();
+      // No permitir que el usuario se autoapruebe ni reactive su perfil.
+      // El alta y la aprobación se realizan desde Cloud Functions.
+      allow create, update, delete: if isAdmin();
     }
 
     match /marketplaceProductos/{productoId} {
@@ -1200,18 +1217,20 @@ service cloud.firestore {
         || isAdmin()
         || (signedIn() && resource.data.vendedorId == request.auth.uid);
 
-      allow create: if signedIn()
+      allow create: if marketplaceSellerApproved()
         && request.resource.data.vendedorId == request.auth.uid
         && request.resource.data.propietarioId == request.auth.uid;
 
       allow update: if isAdmin()
-        || (signedIn()
+        || (marketplaceSellerApproved()
           && resource.data.vendedorId == request.auth.uid
           && request.resource.data.vendedorId == resource.data.vendedorId
+          && request.resource.data.propietarioId == resource.data.propietarioId
           && request.resource.data.reservado == resource.data.reservado);
 
       allow delete: if isAdmin()
-        || (signedIn() && resource.data.vendedorId == request.auth.uid);
+        || (marketplaceSellerApproved()
+          && resource.data.vendedorId == request.auth.uid);
     }
 
     match /marketplaceNotificaciones/{notificacionId} {
@@ -1254,10 +1273,6 @@ service cloud.firestore {
       allow read: if isAdmin();
       allow write: if false;
     }
-
-
-
-
 
     // =========================================================
     // LISTA DE ESPERA DE MANDADITOS

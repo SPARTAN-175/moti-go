@@ -143,6 +143,40 @@ service firebase.storage {
     }
 
     // =====================================================
+    // MOTI GO MARKETPLACE - IMÁGENES DE PRODUCTOS
+    // Ruta aislada: marketplace-productos/{uid}/{archivo}
+    // Solo vendedores aprobados pueden subir, reemplazar o borrar.
+    // =====================================================
+
+    function marketplaceSellerApproved(uid) {
+      return signedIn()
+        && uid == request.auth.uid
+        && firestore.get(
+          /databases/(default)/documents/marketplacePerfiles/$(uid)
+        ).data.activo == true
+        && firestore.get(
+          /databases/(default)/documents/marketplacePerfiles/$(uid)
+        ).data.verificadoAdmin == true
+        && firestore.get(
+          /databases/(default)/documents/marketplacePerfiles/$(uid)
+        ).data.estadoVendedor == 'aprobado'
+        && firestore.get(
+          /databases/(default)/documents/marketplaceRoles/$(uid)
+        ).data.rol == 'vendedor'
+        && firestore.get(
+          /databases/(default)/documents/marketplaceRoles/$(uid)
+        ).data.activo == true;
+    }
+
+    match /marketplace-productos/{uid}/{archivo} {
+      allow read: if true;
+      allow create, update: if marketplaceSellerApproved(uid)
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow delete: if marketplaceSellerApproved(uid) || isAdmin();
+    }
+
+    // =====================================================
     // TODO LO DEMÁS QUEDA BLOQUEADO
     // =====================================================
 
