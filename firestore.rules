@@ -1196,6 +1196,7 @@ service cloud.firestore {
     match /marketplacePedidos/{pedidoId} {
       allow read: if isAdmin()
         || (signedIn() && resource.data.clienteId == request.auth.uid)
+        || (signedIn() && resource.data.vendedorId == request.auth.uid)
         || (marketplaceRole(['almacen'])
           && resource.data.estado in [
             'listo_para_recoger', 'listo_para_ruta', 'programado',
@@ -1203,6 +1204,28 @@ service cloud.firestore {
           ]);
 
       allow create, update, delete: if isAdmin();
+    }
+
+    match /marketplaceDeudasVendedor/{deudaId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.vendedorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /marketplaceLiquidacionesVendedor/{liquidacionId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.vendedorId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /marketplaceCuentasBancarias/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create, update: if marketplaceSellerApproved() && request.auth.uid == uid
+        && request.resource.data.vendedorId == request.auth.uid
+        && request.resource.data.banco is string
+        && request.resource.data.titular is string
+        && request.resource.data.cuenta is string
+        && request.resource.data.cuenta.matches('^[0-9]{10,18}$')
+        && request.resource.data.keys().hasOnly(['vendedorId','banco','titular','cuenta','tipo','referencia','activa','actualizadoEn']);
+      allow delete: if isAdmin();
     }
 
     match /marketplacePerfiles/{uid} {

@@ -177,6 +177,25 @@ service firebase.storage {
     }
 
     // =====================================================
+    // MOTI GO MARKETPLACE - COMPROBANTES DE TRANSFERENCIA
+    // El comprador solo puede subir su comprobante al pedido propio.
+    // El administrador puede leerlo para verificar contra el banco.
+    // =====================================================
+    match /marketplace-comprobantes/{uid}/{pedidoId}/{archivo} {
+      function orderDoc() {
+        return firestore.get(/databases/(default)/documents/marketplacePedidos/$(pedidoId));
+      }
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && orderDoc().data.clienteId == uid
+        && orderDoc().data.pagoEstado in ['pendiente','rechazado']
+        && request.resource.size <= 8 * 1024 * 1024
+        && (request.resource.contentType.matches('image/(jpeg|png|webp)') || request.resource.contentType == 'application/pdf');
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid && orderDoc().data.clienteId == uid);
+      allow delete: if isAdmin();
+    }
+
+    // =====================================================
     // TODO LO DEMÁS QUEDA BLOQUEADO
     // =====================================================
 
