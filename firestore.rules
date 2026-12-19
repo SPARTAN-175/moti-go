@@ -1143,7 +1143,7 @@ service cloud.firestore {
     }
 
     match /marketplaceRoles/{uid} {
-      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow read: if isAdmin() || marketplaceRole(['admin']) || (signedIn() && request.auth.uid == uid);
       // Los roles solo los asigna el administrador. Las altas de vendedores
       // se resuelven mediante Cloud Functions con Admin SDK.
       allow create, update, delete: if isAdmin();
@@ -1207,12 +1207,12 @@ service cloud.firestore {
     }
 
     match /marketplaceDeudasVendedor/{deudaId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.vendedorId == request.auth.uid);
+      allow read: if isAdmin() || marketplaceRole(['admin']) || (signedIn() && resource.data.vendedorId == request.auth.uid);
       allow write: if false;
     }
 
     match /marketplaceLiquidacionesVendedor/{liquidacionId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.vendedorId == request.auth.uid);
+      allow read: if isAdmin() || marketplaceRole(['admin']) || (signedIn() && resource.data.vendedorId == request.auth.uid);
       allow write: if false;
     }
 
