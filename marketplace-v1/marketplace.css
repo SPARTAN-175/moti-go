@@ -87,3 +87,21 @@ body.marketplace-embedded-admin .modal-root{z-index:99999}
 .seller-request-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .seller-request-actions button{flex:1 1 125px;min-width:0;white-space:normal;line-height:1.25}
 @media(max-width:420px){.seller-request-product>img{flex-basis:72px;width:72px;height:72px;max-width:72px}.seller-request-heading{flex-direction:column}.seller-request-actions button{flex-basis:100%}}
+
+/* Panel vendedor: tarjetas y filtros de solicitudes */
+.seller-request-filters{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 16px}
+.seller-request-filters button{border:1px solid #d9e8df;background:#f2f8f4;color:#176b45;border-radius:999px;padding:9px 13px;font:inherit;font-size:.88rem;font-weight:650;white-space:nowrap}
+.seller-request-filters button.active{background:#087b49;color:#fff;border-color:#087b49}
+.seller-request-card{display:block!important;width:100%;box-sizing:border-box;min-width:0;overflow:hidden;padding:16px!important;margin:0 0 14px}
+.seller-request-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.seller-request-heading>div{min-width:0;flex:1}
+.seller-request-status{display:inline-flex;align-items:center;border-radius:999px;padding:6px 10px;background:#e8f5ed;color:#176b45;font-size:.8rem;font-weight:700;white-space:normal}
+.seller-request-items{display:grid;gap:10px;margin:14px 0}
+.seller-request-product{display:flex;align-items:flex-start;gap:12px;min-width:0;width:100%;box-sizing:border-box;padding:12px;border:1px solid #e3ece6;border-radius:13px;background:#fbfdfb}
+.seller-request-product img{width:88px;height:88px;flex:0 0 88px;object-fit:cover;border-radius:10px;background:#edf2ee}
+.seller-request-product-info{display:flex;flex:1;flex-direction:column;gap:6px;min-width:0;overflow-wrap:anywhere}
+.seller-product-attributes{display:flex;flex-wrap:wrap;gap:5px}
+.seller-product-attribute{display:inline-block;max-width:100%;padding:4px 7px;border-radius:7px;background:#f0f5f1;color:#52635a;font-size:.78rem;line-height:1.35;overflow-wrap:anywhere}
+.seller-request-actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:12px}
+.seller-request-actions button{flex:1 1 145px;min-width:0;white-space:normal}
+@media(max-width:520px){.seller-request-card{padding:12px!important}.seller-request-heading{display:block}.seller-request-status{margin-top:8px}.seller-request-product{gap:9px;padding:9px}.seller-request-product img{width:72px;height:72px;flex-basis:72px}.seller-request-actions{display:grid;grid-template-columns:1fr}.seller-request-actions button{width:100%}}
