@@ -1177,16 +1177,71 @@ export const marketplaceCrearPedidosTransferencia = onCall({region:REGION}, asyn
     else {const allowed=(config.zonasPermitidas||[]).map(x=>String(x).trim().toLowerCase());if(!allowed.includes(zone))throw new HttpsError('failed-precondition','La localidad no está habilitada para entregas.');}
   }
   const grouped=new Map(), seen=new Set();
-  for(const row of rows){
-    const productId=String(row.productoId||''),qty=Number(row.cantidad);
-    const cartKey=`${productId}__${row.varianteIndex===null||row.varianteIndex===undefined?'base':Number(row.varianteIndex)}`;if(!productId||seen.has(cartKey)||!Number.isInteger(qty)||qty<1||qty>100) throw new HttpsError('invalid-argument','Producto o cantidad inválida; no repitas la misma variante.');
-    seen.add(cartKey);const snap=await db.doc(`marketplaceProductos/${productId}`).get();
-    if(!snap.exists)throw new HttpsError('not-found','Uno de los productos ya no existe.');
-    const p=snap.data(),sellerId=String(p.vendedorId||p.propietarioId||'');
-    if(p.activo!==true||!sellerId||sellerId===uid)throw new HttpsError('failed-precondition',`El producto ${p.nombre||''} no está disponible para esta compra.`);
-    const price=Number(p.precio);if(!Number.isFinite(price)||price<0)throw new HttpsError('failed-precondition',`El precio de ${p.nombre||'un producto'} no es válido.`);
-    const variantIndex=row.varianteIndex===null||row.varianteIndex===undefined?null:Number(row.varianteIndex);let variantName='';if(Array.isArray(p.variantes)&&p.variantes.length){if(!Number.isInteger(variantIndex)||variantIndex<0||variantIndex>=p.variantes.length)throw new HttpsError('invalid-argument',`Selecciona una variante para ${p.nombre}.`);const v=p.variantes[variantIndex];if(Number(v.stock||0)-Number(v.reservado||0)<qty)throw new HttpsError('failed-precondition',`No hay existencias suficientes de ${v.nombre||'la variante'} de ${p.nombre}.`);variantName=String(v.nombre||[v.talla,v.color].filter(Boolean).join(' · '));}else if(variantIndex!==null)throw new HttpsError('invalid-argument','La variante seleccionada ya no existe.');const item={productoId:productId,varianteIndex,varianteNombre:variantName,nombre:String(p.nombre||'Producto'),precioSnapshot:money(price),cantidad:qty,imagenes:Array.isArray(p.imagenes)?p.imagenes.slice(0,8):[p.imagenUrl].filter(Boolean),vendedorId:sellerId,vendedorNombre:String(p.vendedorNombre||p.tiendaNombre||'Vendedor local')};
-    if(!grouped.has(sellerId))grouped.set(sellerId,[]);grouped.get(sellerId).push(item);
+  for (const row of rows) {
+    const productId = String(row.productoId || '');
+    const qty = Number(row.cantidad);
+    const rawVariantIndex = row.varianteIndex;
+    const selectedVariantIndex = rawVariantIndex === null || rawVariantIndex === undefined || rawVariantIndex === ''
+      ? null
+      : Number(rawVariantIndex);
+
+    if (!productId || !Number.isInteger(qty) || qty < 1 || qty > 100) {
+      throw new HttpsError('invalid-argument', 'Producto o cantidad inválida.');
+    }
+    if (selectedVariantIndex !== null && (!Number.isInteger(selectedVariantIndex) || selectedVariantIndex < 0)) {
+      throw new HttpsError('invalid-argument', 'La variante seleccionada no es válida.');
+    }
+
+    const cartKey = `${productId}__${selectedVariantIndex === null ? 'base' : selectedVariantIndex}`;
+    if (seen.has(cartKey)) {
+      throw new HttpsError('invalid-argument', 'No repitas el mismo producto y variante en el carrito.');
+    }
+    seen.add(cartKey);
+
+    const snap = await db.doc(`marketplaceProductos/${productId}`).get();
+    if (!snap.exists) throw new HttpsError('not-found', 'Uno de los productos ya no existe.');
+
+    const product = snap.data() || {};
+    const sellerId = String(product.vendedorId || product.propietarioId || '');
+    if (product.activo !== true || !sellerId || sellerId === uid) {
+      throw new HttpsError('failed-precondition', `El producto ${product.nombre || ''} no está disponible para esta compra.`);
+    }
+
+    const price = Number(product.precio);
+    if (!Number.isFinite(price) || price < 0) {
+      throw new HttpsError('failed-precondition', `El precio de ${product.nombre || 'un producto'} no es válido.`);
+    }
+
+    const productVariants = Array.isArray(product.variantes) ? product.variantes : [];
+    let variantName = '';
+    if (productVariants.length > 0) {
+      if (selectedVariantIndex === null || selectedVariantIndex >= productVariants.length) {
+        throw new HttpsError('invalid-argument', `Selecciona una variante para ${product.nombre}.`);
+      }
+      const selectedVariant = productVariants[selectedVariantIndex];
+      const availableVariantStock = Number(selectedVariant.stock || 0) - Number(selectedVariant.reservado || 0);
+      if (availableVariantStock < qty) {
+        throw new HttpsError('failed-precondition', `No hay existencias suficientes de ${selectedVariant.nombre || 'la variante'} de ${product.nombre}.`);
+      }
+      variantName = String(selectedVariant.nombre || [selectedVariant.talla, selectedVariant.color].filter(Boolean).join(' · '));
+    } else if (selectedVariantIndex !== null) {
+      throw new HttpsError('invalid-argument', 'La variante seleccionada ya no existe.');
+    }
+
+    const item = {
+      productoId: productId,
+      varianteIndex: selectedVariantIndex,
+      varianteNombre: variantName,
+      nombre: String(product.nombre || 'Producto'),
+      precioSnapshot: money(price),
+      cantidad: qty,
+      imagenes: Array.isArray(product.imagenes) ? product.imagenes.slice(0, 8) : [product.imagenUrl].filter(Boolean),
+      vendedorId: sellerId,
+      vendedorNombre: String(product.vendedorNombre || product.tiendaNombre || 'Vendedor local')
+    };
+
+    if (!grouped.has(sellerId)) grouped.set(sellerId, []);
+    grouped.get(sellerId).push(item);
   }
   const sellerIds=[...grouped.keys()];
   const [profiles,bankAccounts,sellerRoles]=await Promise.all([
@@ -1236,7 +1291,7 @@ export const marketplaceVendedorConfirmarDisponibilidad = onCall({region:REGION}
     }else{
       const items=Array.isArray(o.items)?o.items:[],productIds=[...new Set(items.map(i=>i.productoId))],refs=productIds.map(id=>db.doc(`marketplaceProductos/${id}`)),snaps=[];for(const ref of refs)snaps.push(await tx.get(ref));
       const totals=new Map();for(const item of items){if(!totals.has(item.productoId))totals.set(item.productoId,{qty:0,variants:{}});const t=totals.get(item.productoId);t.qty+=Number(item.cantidad||0);if(item.varianteIndex!==null&&item.varianteIndex!==undefined)t.variants[item.varianteIndex]=(t.variants[item.varianteIndex]||0)+Number(item.cantidad||0);}
-      totals.forEach((t,id)=>{const idx=refs.findIndex(ref=>ref.id===id),snap=snaps[idx];if(!snap.exists)return;const d=snap.data(),patch={reservado:Math.max(0,Number(d.reservado||0)-t.qty),actualizadoEn:FieldValue.serverTimestamp()};if(Object.keys(t.variants).length){const variants=[...(d.variantes||[])];for(const [variantIndex,qty] of Object.entries(t.variants)){const v=variants[Number(variantIndex)];if(v)variants[Number(variantIndex)]={...v,reservado:Math.max(0,Number(v.reservado||0)-qty)};}patch.variantes=variants;}tx.update(refs[idx],patch);});
+      totals.forEach((t,id)=>{const idx=refs.findIndex(ref=>ref.id===id),snap=snaps[idx];if(!snap.exists)return;const d=snap.data(),patch={reservado:Math.max(0,Number(d.reservado||0)-t.qty),actualizadoEn:FieldValue.serverTimestamp()};if(Object.keys(t.variants).length){const variants=[...(d.variantes||[])];for(const [storedVariantIndex,qty] of Object.entries(t.variants)){const index=Number(storedVariantIndex);const v=variants[index];if(v)variants[index]={...v,reservado:Math.max(0,Number(v.reservado||0)-qty)};}patch.variantes=variants;}tx.update(refs[idx],patch);});
       tx.update(reqRef,{estado:'cancelado',pagoEstado:'cancelado',motivoRechazoVendedor:motivo,rechazadoPorVendedor:uid,rechazadoEn:FieldValue.serverTimestamp(),actualizadoEn:FieldValue.serverTimestamp()});
       tx.update(orderRef,{estado:'cancelado',pagoEstado:'cancelado',reservaActiva:false,reservaLiberadaEn:FieldValue.serverTimestamp(),motivoCancelacion:motivo,actualizadoEn:FieldValue.serverTimestamp()});
     }
