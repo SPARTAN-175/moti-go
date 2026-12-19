@@ -235,12 +235,21 @@ export const marketplaceExpirarSesionesCheckout = onSchedule({region:REGION,sche
 
 // Libera reservas de checkouts abandonados. Si un pago llega tarde, el webhook lo marca para revisión/reembolso.
 export const marketplaceLiberarReservasExpiradas = onSchedule({region:REGION,schedule:'every 1 minutes',timeZone:'America/Mexico_City'},async()=>{
-  const cutoff=Timestamp.fromMillis(Date.now()-30*60*1000);
+  // El plazo de pago comienza cuando el vendedor confirma disponibilidad,
+  // no cuando el comprador creó el pedido. Se conceden 24 horas para transferir.
+  const paymentWindowMs=24*60*60*1000;
+  const now=Date.now();
   const snap=await db.collection('marketplacePedidos').where('estado','==','pendiente_pago').limit(200).get();
   for(const orderDoc of snap.docs){
     const order=orderDoc.data();
-    if(!order.creadoEn || order.creadoEn.toDate()>cutoff.toDate() || order.pagoEstado!=='pendiente') continue;
-    await liberarReservaMarketplace(orderDoc.ref,'expirado','Checkout sin pago confirmado después de 30 minutos; reserva liberada automáticamente.');
+    if(order.pagoEstado!=='pendiente') continue;
+    const confirmedAt=order.disponibilidadConfirmadaEn?.toMillis?.()
+      || order.disponibilidadConfirmadaEn?.toDate?.()?.getTime?.()
+      || order.creadoEn?.toMillis?.()
+      || order.creadoEn?.toDate?.()?.getTime?.()
+      || 0;
+    if(!confirmedAt || now-confirmedAt<paymentWindowMs) continue;
+    await liberarReservaMarketplace(orderDoc.ref,'expirado','El plazo de 24 horas para realizar la transferencia venció después de la confirmación de disponibilidad; la reserva fue liberada automáticamente.');
   }
 });
 
