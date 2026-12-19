@@ -231,6 +231,34 @@ if(state.role.rol==='admin'){const snap=await getDocs(query(collection(db,'marke
 if(['admin','almacen'].includes(state.role.rol))$('readyOrders').innerHTML=state.allOrders.filter(o=>o.estado==='listo_para_ruta').map(o=>`<div class="ops-card"><b>${esc(o.folio||o.id)}</b><p>${esc(o.zona||'Zona no indicada')} · ${esc(o.nombreRecibe||'Cliente')} · ${money(o.total)}</p><p>${(o.items||[]).length} líneas de producto · ${esc(o.direccion||'Recoger en almacén')}</p><div class="ops-actions"><button class="secondary-btn" data-print-order-label="${esc(o.id)}">Imprimir etiqueta consolidada</button></div></div>`).join('')||'<p class="muted small">No hay pedidos listos para ruta.</p>';if(state.role.rol==='repartidor'){state.routes=state.opsRoutes.filter(r=>r.repartidorId===state.user.uid);$('riderRoutes').innerHTML=state.routes.map(routeCard).join('')||'<p class="muted small">No tienes rutas asignadas.</p>';bindRouteButtons();}if(['admin','almacen'].includes(state.role.rol)){const pickup=state.opsRoutes.filter(r=>r.tipo==='recoleccion');const delivery=state.opsRoutes.filter(r=>r.tipo==='entrega');$('pickupRoutes').innerHTML=pickup.map(routeCard).join('')||'<p class="muted small">Todavía no hay propuestas de recolección.</p>';$('deliveryRoutes').innerHTML=delivery.map(routeCard).join('')||'<p class="muted small">Todavía no hay propuestas de entrega.</p>';bindRouteButtons();}if(state.role.rol==='admin')loadOperationConfig();bindOpsButtons();
 }catch(e){toast('No se pudo actualizar el panel operativo: '+friendlyError(e),'error');}}
 
+
+function bindWarehousePickupButtons(){
+  document.querySelectorAll('[data-warehouse-pickup]').forEach(button=>{
+    if(button.dataset.bound==='1')return;
+    button.dataset.bound='1';
+    button.addEventListener('click',async()=>{
+      const pedidoId=button.dataset.warehousePickup;
+      if(!pedidoId)return;
+      const codigo=window.prompt('Ingresa el código de recogida que presenta el cliente:');
+      if(codigo===null)return;
+      if(!String(codigo).trim()){
+        toast('Debes ingresar el código de recogida.','error');
+        return;
+      }
+      button.disabled=true;
+      try{
+        await callConfirmWarehousePickup({pedidoId,codigo:String(codigo).trim()});
+        toast('Recogida confirmada correctamente.','success');
+        await loadOperationsPanel();
+      }catch(error){
+        toast(friendlyError(error),'error');
+      }finally{
+        button.disabled=false;
+      }
+    });
+  });
+}
+
 async function loadOperationConfig(){
   const form=$('operationConfigForm');
   const snap=await getDoc(doc(db,'marketplaceConfig','operacion'));
