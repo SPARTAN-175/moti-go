@@ -67,3 +67,23 @@ body.marketplace-embedded-admin main>.view:not(#view-operacion){display:none!imp
 body.marketplace-embedded-admin #view-operacion{display:block!important;padding:0 10px}
 body.marketplace-embedded-admin #view-operacion>.page-title-row{margin-bottom:12px}
 body.marketplace-embedded-admin .modal-root{z-index:99999}
+
+/* Tarjetas de solicitudes del vendedor: diseño adaptable sin comprimir el texto */
+.seller-request-card{display:flex;flex-direction:column;align-items:stretch;gap:14px;padding:14px;min-width:0}
+.seller-request-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}
+.seller-request-heading>div{flex:1;min-width:0}
+.seller-request-heading b{font-size:14px;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+.seller-request-heading small{font-size:12px;white-space:normal;overflow-wrap:anywhere;line-height:1.4}
+.seller-request-status{display:inline-flex;align-items:center;justify-content:center;border-radius:999px;padding:6px 9px;background:#e9f5ee;color:#087443;font-size:11px;font-weight:800;white-space:nowrap}
+.seller-request-items{display:grid;gap:10px;min-width:0}
+.seller-request-product{display:flex;align-items:flex-start;gap:12px;padding:12px;border:1px solid #e7eee9;border-radius:12px;background:#fbfdfb;min-width:0}
+.seller-request-product>img{display:block;flex:0 0 88px;width:88px;height:88px;max-width:88px;object-fit:cover;border-radius:10px;background:#eef3ef}
+.seller-request-product-info{display:flex;flex:1;flex-direction:column;gap:6px;min-width:0}
+.seller-request-product-info>b{font-size:14px;line-height:1.35;white-space:normal;overflow-wrap:anywhere}
+.seller-product-meta{font-size:12px;color:var(--muted);line-height:1.4}
+.seller-product-attributes{display:flex;flex-wrap:wrap;gap:5px}
+.seller-product-attribute{display:inline-block;max-width:100%;padding:4px 7px;border-radius:7px;background:#f0f5f1;color:#42544a;font-size:11px;line-height:1.35;overflow-wrap:anywhere}
+.seller-product-attribute b{display:inline;font-size:11px;white-space:normal}
+.seller-request-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.seller-request-actions button{flex:1 1 125px;min-width:0;white-space:normal;line-height:1.25}
+@media(max-width:420px){.seller-request-product>img{flex-basis:72px;width:72px;height:72px;max-width:72px}.seller-request-heading{flex-direction:column}.seller-request-actions button{flex-basis:100%}}
