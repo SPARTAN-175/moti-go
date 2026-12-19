@@ -43,7 +43,7 @@ const statusLabels = {
 const state = {
   user:null, profile:null, role:null, mainAdmin:false, products:[], sellerProducts:[], cart:loadJSON('motiMpCart',[]), favorites:new Set(loadJSON('motiMpFavorites',[])),
   orders:[], transferPayments:[], notifications:[], sellerRequests:[], sellerApplications:[], allRequests:[], allOrders:[], routes:[], opsRoutes:[], roles:[], operationConfig:null, coverageZones:[], coverageSearch:'', sellerRequestFilter:'activas', view:'inicio', category:'todos', search:'', selectedRating:5,
-  unsubs:[], productUnsub:null, orderUnsub:null, notificationUnsub:null, requestUnsub:null, roleUnsub:null, profileUnsub:null, sellerProductsUnsub:null, opsRequestUnsub:null, opsRouteUnsub:null, productsUnsub:null, adminSellerDebts:[], notificationPanel:false, activeSlide:0, opTab:'almacen', cameraStream:null, cameraScanActive:false
+  unsubs:[], productUnsub:null, orderUnsub:null, notificationUnsub:null, requestUnsub:null, roleUnsub:null, profileUnsub:null, sellerProductsUnsub:null, opsRequestUnsub:null, opsRouteUnsub:null, productsUnsub:null, notificationPanel:false, activeSlide:0, opTab:'almacen', cameraStream:null, cameraScanActive:false
 };
 function loadJSON(key, fallback){ try { const v=JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch { return fallback; } }
 function saveJSON(key,value){ try{localStorage.setItem(key,JSON.stringify(value));}catch{} }
@@ -231,36 +231,43 @@ if(state.role.rol==='admin'){const snap=await getDocs(query(collection(db,'marke
 if(['admin','almacen'].includes(state.role.rol))$('readyOrders').innerHTML=state.allOrders.filter(o=>o.estado==='listo_para_ruta').map(o=>`<div class="ops-card"><b>${esc(o.folio||o.id)}</b><p>${esc(o.zona||'Zona no indicada')} · ${esc(o.nombreRecibe||'Cliente')} · ${money(o.total)}</p><p>${(o.items||[]).length} líneas de producto · ${esc(o.direccion||'Recoger en almacén')}</p><div class="ops-actions"><button class="secondary-btn" data-print-order-label="${esc(o.id)}">Imprimir etiqueta consolidada</button></div></div>`).join('')||'<p class="muted small">No hay pedidos listos para ruta.</p>';if(state.role.rol==='repartidor'){state.routes=state.opsRoutes.filter(r=>r.repartidorId===state.user.uid);$('riderRoutes').innerHTML=state.routes.map(routeCard).join('')||'<p class="muted small">No tienes rutas asignadas.</p>';bindRouteButtons();}if(['admin','almacen'].includes(state.role.rol)){const pickup=state.opsRoutes.filter(r=>r.tipo==='recoleccion');const delivery=state.opsRoutes.filter(r=>r.tipo==='entrega');$('pickupRoutes').innerHTML=pickup.map(routeCard).join('')||'<p class="muted small">Todavía no hay propuestas de recolección.</p>';$('deliveryRoutes').innerHTML=delivery.map(routeCard).join('')||'<p class="muted small">Todavía no hay propuestas de entrega.</p>';bindRouteButtons();}if(state.role.rol==='admin')loadOperationConfig();bindOpsButtons();
 }catch(e){toast('No se pudo actualizar el panel operativo: '+friendlyError(e),'error');}}
 
-async function loadAdminSellerDebts(){
-  const host=$('sellerDebtsAdmin');
-  if(!host||state.role?.rol!=='admin')return;
-  try{
-    const snap=await getDocs(query(collection(db,'marketplaceDeudasVendedor'),orderBy('creadoEn','desc'),limit(200)));
-    state.adminSellerDebts=snap.docs.map(d=>({id:d.id,...d.data()}));
-    const pending=state.adminSellerDebts.filter(d=>d.estado==='pendiente');
-    const grouped=new Map();
-    pending.forEach(d=>{const key=d.vendedorId||'sin_vendedor';if(!grouped.has(key))grouped.set(key,{vendedorId:key,nombre:d.vendedorNombre||key,total:0,count:0,items:[]});const g=grouped.get(key);g.total+=Number(d.monto||0);g.count++;g.items.push(d);});
-    host.innerHTML=[...grouped.values()].map(g=>`<article class="ops-card"><b>${esc(g.nombre)}</b><p>${g.count} servicio(s) pendiente(s) · <strong>${money(g.total)}</strong></p><small class="muted">Vendedor: ${esc(g.vendedorId)}</small></article>`).join('')||'<p class="small muted">No hay deudas pendientes de vendedores.</p>';
-  }catch(e){host.innerHTML=`<p class="small muted">No se pudieron cargar las deudas: ${esc(friendlyError(e))}</p>`;throw e;}
-}
-function bindWarehousePickupButtons(){
-  document.querySelectorAll('[data-warehouse-pickup]').forEach(button=>{
-    if(button.dataset.bound==='1')return;
-    button.dataset.bound='1';
-    button.addEventListener('click',async()=>{
-      const pedidoId=button.dataset.warehousePickup;
-      const codigo=prompt('Ingresa el código de recogida que presenta el cliente:');
-      if(codigo===null||!codigo.trim())return;
-      button.disabled=true;
-      try{
-        await callConfirmWarehousePickup({pedidoId,codigo:codigo.trim()});
-        toast('Recogida confirmada.');
-        renderOpsData();
-      }catch(e){toast(friendlyError(e),'error');}
-      finally{button.disabled=false;}
-    });
+async function loadOperationConfig(){
+  const form=$('operationConfigForm');
+  const snap=await getDoc(doc(db,'marketplaceConfig','operacion'));
+  const cfg=snap.exists()?snap.data():null;
+  state.operationConfig=cfg||null;
+  if(!form)return;
+  const fields={
+    configDeliveryFee:cfg?.tarifaEntrega,
+    configCommission:cfg?.comisionMarketplacePct,
+    configMaxStops:cfg?.maxParadasRuta,
+    configMaxTownDays:cfg?.plazoMaxDiasCabecera,
+    configMaxRemoteDays:cfg?.plazoMaxDiasComunidad,
+    configWarehouseLat:cfg?.almacenLat,
+    configWarehouseLng:cfg?.almacenLng,
+    configPickupKmCost:cfg?.costoKmRecoleccion,
+    configDeliveryKmCost:cfg?.costoKmEntrega,
+    configAvgSpeed:cfg?.velocidadPromedioKmH,
+    configStopMinutes:cfg?.minutosServicioParada,
+    configOperatorHourCost:cfg?.costoOperadorHora,
+    configZoneTariffs:cfg?.tarifasPorZona?JSON.stringify(cfg.tarifasPorZona,null,2):''
+  };
+  Object.entries(fields).forEach(([id,value])=>{
+    const el=$(id);
+    if(el && value!==undefined && value!==null)el.value=String(value);
   });
+  const zones=$('configZones');
+  if(zones)zones.value=JSON.stringify(cfg?.zonasCobertura||[]);
+  const extended=$('configExtendedZones');
+  if(extended)extended.value=JSON.stringify(cfg?.zonasExtendidas||[]);
+  const editor=$('coverageZonesEditor');
+  if(editor){
+    editor.innerHTML=cfg?.configurado
+      ? `<p class="muted small">Configuración operativa cargada. ${Array.isArray(cfg.zonasCobertura)?cfg.zonasCobertura.length:0} localidades registradas.</p>`
+      : '<p class="muted small">La configuración operativa aún no está guardada. Completa la cobertura y las tarifas antes de habilitar compras.</p>';
+  }
 }
+
 function bindOpsButtons(){document.querySelectorAll('[data-print-request-label]').forEach(b=>{if(b.dataset.bound)return;b.dataset.bound='1';b.addEventListener('click',()=>printRequestLabel(b.dataset.printRequestLabel));});document.querySelectorAll('[data-print-order-label]').forEach(b=>{if(b.dataset.bound)return;b.dataset.bound='1';b.addEventListener('click',()=>printOrderLabel(b.dataset.printOrderLabel));});document.querySelectorAll('[data-receive-request]').forEach(b=>{if(b.dataset.bound)return;b.dataset.bound='1';b.addEventListener('click',()=>receiveRequest(b.dataset.receiveRequest,b));});document.querySelectorAll('[data-request-detail]').forEach(b=>{if(b.dataset.bound)return;b.dataset.bound='1';b.addEventListener('click',()=>{const r=state.allRequests.find(x=>x.id===b.dataset.requestDetail)||state.sellerRequests.find(x=>x.id===b.dataset.requestDetail);if(r)openModal(`<div class="modal-form"><h2>Solicitud ${esc(r.folio||r.id)}</h2><pre style="white-space:pre-wrap;font-size:11px">${esc(JSON.stringify(r,null,2))}</pre></div>`);});});}
 async function receiveRequest(id,button){setBusy(button,true,'Registrando…');try{const r=state.allRequests.find(x=>x.id===id)||state.sellerRequests.find(x=>x.id===id);await updateDoc(doc(db,'marketplaceSolicitudesTienda',id),{estado:'recibido_almacen',recibidoPor:state.user.uid,recibidoEn:serverTimestamp(),actualizadoEn:serverTimestamp()});await addDoc(collection(db,'marketplaceRecepciones'),{solicitudId:id,pedidoId:r?.pedidoId||null,vendedorId:r?.vendedorId||null,recibidoPor:state.user.uid,estado:'completo',creadoEn:serverTimestamp()});toast('Recepción registrada.');}catch(e){toast(friendlyError(e),'error');}finally{setBusy(button,false);}}
 function routeCard(r){return `<div class="ops-card"><div class="ops-card-header"><div><b>${esc(r.folio||r.id)} · ${r.tipo==='recoleccion'?'Recolección':'Entrega'}</b><p>${(r.paradas||[]).length} paradas · ${esc(r.estado||'propuesta')} · Distancia total: ${r.distanciaKmEstimada==null?'total pendiente de coordenadas':Number(r.distanciaKmEstimada).toFixed(1)+' km total'}${r.distanciaKmEstimada==null&&r.distanciaEntreParadasKm!=null?' · '+Number(r.distanciaEntreParadasKm).toFixed(1)+' km entre paradas':''}${r.duracionMinEstimada!=null?' · '+Math.round(r.duracionMinEstimada)+' min aprox.':''}${r.costoOperativoEstimado!=null?' · costo operativo aprox. '+money(r.costoOperativoEstimado):r.costoKilometrajeEstimado!=null?' · costo por km aprox. '+money(r.costoKilometrajeEstimado):''}</p></div><span class="status-pill">${esc(r.estado||'propuesta')}</span></div><div class="ops-actions">${r.estado==='propuesta'&&state.role?.rol==='admin'?`<button class="primary-btn" data-assign-route="${esc(r.id)}">Asignar repartidor</button>`:''}${r.estado==='asignada'&&r.repartidorId===state.user?.uid?`<button class="primary-btn" data-start-route="${esc(r.id)}">Iniciar ruta</button>`:''}${r.estado==='en_curso'&&r.repartidorId===state.user?.uid?`<button class="secondary-btn" data-complete-route="${esc(r.id)}">Finalizar ruta</button>`:''}</div>${(r.paradas||[]).map((p,i)=>`<div class="order-items-preview"><span class="order-item-chip">${i+1}. ${esc(p.nombre||p.direccion||p.folio||'Parada')}</span>${r.tipo==='entrega'&&r.estado==='en_curso'&&r.repartidorId===state.user?.uid&&p.estado!=='entregado'?`<button class="secondary-btn" data-route-delivery="${esc(r.id)}" data-order-id="${esc(p.pedidoId)}">Confirmar entrega</button>`:''}${r.tipo==='recoleccion'&&r.estado==='en_curso'&&r.repartidorId===state.user?.uid&&p.estado!=='recogido'?`<button class="secondary-btn" data-route-pickup="${esc(r.id)}" data-request-id="${esc(p.solicitudId)}">Confirmar recolección</button>`:''}</div>`).join('')}</div>`;}
